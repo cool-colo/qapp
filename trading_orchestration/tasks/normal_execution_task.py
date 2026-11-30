@@ -9,7 +9,12 @@ class NormalExecutionTask(BusinessTask):
     def advance(self, context):
         host = self.bridge.host
         if not host._within_execution_window():
-            return Decision(RunState.SUCCEEDED, "normal_window_closed")
+            state = self.bridge.execution_state()
+            if state["complete"]:
+                return Decision(RunState.SUCCEEDED, "target_achieved")
+            return Decision(RunState.EXPIRED, "normal_window_closed",
+                            {"target_version": state["version"], "remaining": state["remaining"],
+                             "pending_orders": state["pending_orders"]})
         if host._trading_paused:
             return Decision(RunState.WAITING, "user_paused")
         self.bridge.execute()

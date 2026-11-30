@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, fields
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from types import MappingProxyType
 from typing import Mapping
@@ -21,6 +21,7 @@ class OrchestrationConfig:
     execution_components: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
     cleanup_reconciliation_enabled: bool = True
     planning_components: Mapping[str, str] = field(default_factory=dict)
+    sell_exposure_tolerance: Decimal = Decimal("0.10")
 
     @classmethod
     def load(cls, path: str) -> OrchestrationConfig:
@@ -64,11 +65,25 @@ class OrchestrationConfig:
         result = {}
         profiles = {}
         planners = {}
+        sell_exposure_tolerance = cls.sell_exposure_tolerance
         for name, priority in defaults.items():
             values = configured.get(name, {})
-            if not isinstance(values, dict) or set(values) - {"enabled", "priority", "can_preempt", "preemptible", "skip_entry_cleanup", "skip_exit_cleanup", "splitter", "cancellation", "planner"}:
+            allowed = {"enabled", "priority", "can_preempt", "preemptible", "skip_entry_cleanup",
+                       "skip_exit_cleanup", "splitter", "cancellation", "planner"}
+            if name == "normal_execution":
+                allowed.add("sell_exposure_tolerance")
+            if not isinstance(values, dict) or set(values) - allowed:
                 raise ValueError(f"invalid task configuration: {name}")
             values = dict(values)
+            if name == "normal_execution":
+                raw_tolerance = values.pop("sell_exposure_tolerance", sell_exposure_tolerance)
+                error = "normal_execution.sell_exposure_tolerance must be a ratio in [0, 1)"
+                try:
+                    sell_exposure_tolerance = Decimal(str(raw_tolerance))
+                except InvalidOperation as exc:
+                    raise ValueError(error) from exc
+                if not sell_exposure_tolerance.is_finite() or not 0 <= sell_exposure_tolerance < 1:
+                    raise ValueError(error)
             planning_names = {'daily_planning', 'auction_planning', 'scheduled_replan', 'price_limit_replan', 'manual_replan'}
             if name in planning_names:
                 planners[name] = values.pop('planner', 'auction_goal' if name == 'auction_planning' else 'risk_manager')
@@ -103,5 +118,6 @@ class OrchestrationConfig:
             raise ValueError("component IDs must be nonempty strings")
         components.update(custom)
         return cls(exposure, interval, MappingProxyType(result), cleanup_component, MappingProxyType(components),
-                   MappingProxyType(profiles), cleanup_reconciliation_enabled, MappingProxyType(planners))
+                   MappingProxyType(profiles), cleanup_reconciliation_enabled, MappingProxyType(planners),
+                   sell_exposure_tolerance)
 

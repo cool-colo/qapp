@@ -45,6 +45,8 @@ def describe_scheduler(config: OrchestrationConfig, strategy: StrategySchedule) 
             **({"planner": config.planning_components[name]} if name in config.planning_components else {}),
             "trigger": triggers[name], "builtin": False,
         }
+    if "normal_execution" in definitions:
+        definitions["normal_execution"]["sell_exposure_tolerance"] = str(config.sell_exposure_tolerance)
     exposure = asdict(config.exposure)
     exposure["tolerance"] = str(exposure["tolerance"])
     return {"timezone": strategy.timezone_name, "poll_interval_secs": config.poll_interval_secs,

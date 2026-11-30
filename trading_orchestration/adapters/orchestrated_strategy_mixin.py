@@ -3,6 +3,9 @@ from __future__ import annotations
 import hashlib
 import json
 
+from nautilus_trader.model.enums import OrderSide
+from strategies.order_splitter.notional_order_splitter import LimitOrderQuantityRules
+
 class OrchestratedStrategyMixin:
     """Dispatch existing strategy entrypoints through the composed task runtime."""
 
@@ -91,7 +94,20 @@ class OrchestratedStrategyMixin:
     def _submit_order_quantity(self, trading_date, intent, quantity, reason,
                                slice_index=None, slice_count=None):
         bridge = self.orchestration
-        if bridge.engine.owner_task() == "exposure_correction":
+        owner = bridge.engine.owner_task()
+        if owner == "normal_execution" and intent.side == OrderSide.SELL:
+            instrument_id = str(intent.instrument_id)
+            admitted, evidence = bridge.normal_sell_admission.quantity(
+                bridge.snapshot_provider.capture_normal_sell(), self._target_version,
+                instrument_id, quantity, LimitOrderQuantityRules.from_instrument(intent.instrument))
+            intent.context.record(sell_exposure={**evidence, "requested_quantity": quantity,
+                                                 "admitted_quantity": admitted})
+            if admitted <= 0:
+                self._record_order(trading_date, instrument_id, "sell", 0, intent.context.target_qty,
+                                   "deferred", evidence["reason"], intent.context)
+                return False
+            quantity = admitted
+        elif owner == "exposure_correction":
             quantity = bridge.exposure_admission.quantity(
                 bridge.snapshot_provider.capture_order(str(intent.instrument_id)), str(intent.instrument_id),
                 intent.side.name.lower(), quantity, order_price=intent.price.as_decimal())

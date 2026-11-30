@@ -33,7 +33,9 @@ class StrategyBridge:
         self._depth_ack_event_ns = None
         self.snapshot_provider = ExposureSnapshotProvider(host, config.exposure)
         from trading_orchestration.components.allocations.exposure_order_admission import ExposureOrderAdmission
+        from trading_orchestration.components.allocations.normal_sell_admission import NormalSellAdmission
         self.exposure_admission = ExposureOrderAdmission(config.exposure.tolerance)
+        self.normal_sell_admission = NormalSellAdmission(config.sell_exposure_tolerance)
         self.exposure_block = None
         self.pending_tick = False
         self._command_lock = threading.Lock()

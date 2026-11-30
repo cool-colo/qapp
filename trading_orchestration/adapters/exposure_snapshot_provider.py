@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 
+from nautilus_trader.model.enums import MarketStatusAction
 from nautilus_trader.model.identifiers import InstrumentId
 from strategies.order_splitter.notional_order_splitter import LimitOrderQuantityRules
 from strategies.model_target_planners.base import ModelTargetPlanningContext, ModelTargetInstrumentContext
@@ -36,31 +37,50 @@ class ExposureSnapshotProvider:
 
     def capture_positions(self) -> ExposurePositionContext:
         """Value only current holdings; targets and pending buys need no price here."""
+        return self._capture_positions(normal_sell=False)
+
+    def capture_normal_sell(self) -> ExposurePositionContext:
+        return self._capture_positions(normal_sell=True)
+
+    def _capture_positions(self, *, normal_sell: bool) -> ExposurePositionContext:
         host = self.host
         now, day = int(host.clock.timestamp_ns()), host._clock_date()
         error, formal = "", None
         plan = host.trading_state.formal_model
-        if plan is not None:
+        if normal_sell and (plan is None
+                            or host.trading_state.planned_models.get(host._target_version) is not plan):
+            error = "formal_target_version_mismatch"
+        elif plan is not None:
             try:
-                formal = formal_target_from_plan(plan, host._plan_version(plan))
+                version = host._target_version if normal_sell else host._plan_version(plan)
+                formal = formal_target_from_plan(plan, version, value_unweighted_targets=normal_sell)
             except ValueError as exc:
                 error = str(exc)
         positions = {}
         market_value = Decimal(0)
         whole = host.market_snapshots.latest_snapshot()
-        for iid in sorted(host._held_instrument_ids()):
-            qty = host._current_quantity(InstrumentId.from_str(iid))
+        venue = host._instrument_ids[0].venue if host._instrument_ids else None
+        account = host.portfolio.account(venue=venue) if venue is not None else None
+        balance = account.balance_total() if account is not None else None
+        quantities = {}
+        if normal_sell:
+            if account is not None:
+                for position in host.cache.positions_open(account_id=account.id):
+                    iid = str(position.instrument_id)
+                    quantities[iid] = quantities.get(iid, Decimal(0)) + position.signed_decimal_qty()
+        else:
+            quantities = {iid: host._current_quantity(InstrumentId.from_str(iid))
+                          for iid in host._held_instrument_ids()}
+        for iid, qty in sorted(quantities.items()):
             if qty == 0:
                 continue
-            price = self._price(iid, now, whole)
+            price = (self._normal_sell_mark(iid, day, now, whole)
+                     if normal_sell else self._price(iid, now, whole))
             positions[iid] = HoldingSnapshot(qty, price)
             if not price.is_finite() or price <= 0:
                 error = error or f"missing_fresh_price:{iid}"
             else:
                 market_value += qty * price
-        venue = host._instrument_ids[0].venue if host._instrument_ids else None
-        account = host.portfolio.account(venue=venue) if venue is not None else None
-        balance = account.balance_total() if account is not None else None
         if balance is None:
             error = error or "missing_account_balance"
         assets = market_value + (Decimal(0) if balance is None else balance.as_decimal())
@@ -69,6 +89,26 @@ class ExposureSnapshotProvider:
                         for order in sorted(host.replanning_orders(), key=lambda order: str(order.client_order_id)))
         return ExposurePositionContext(now, day.isoformat(), host._execution_activity, assets,
                                        positions, formal, len(pending), error, pending)
+
+    def _normal_sell_mark(self, iid, day, now, whole):
+        host = self.host
+        tick = host.tick_snapshot_for(iid)
+        whole_tick = whole.get(iid)
+        latest_status = max((value for value in (tick, whole_tick)
+                             if value is not None and value.market_status is not None),
+                            key=lambda value: value.ts_event or 0, default=None)
+        suspended = ((latest_status is not None and latest_status.market_status == MarketStatusAction.SUSPEND)
+                     or host._stock_code_for_instrument(iid) in host._suspended_by_date.get(day, ()))
+        if suspended:
+            for candidate in (None if tick is None else tick.last_close,
+                              None if whole_tick is None else whole_tick.last_close,
+                              host._last_close.get(iid)):
+                if candidate is not None:
+                    close = Decimal(str(candidate))
+                    if close.is_finite() and close > 0:
+                        return close
+            return Decimal(0)
+        return self._price(iid, now, whole)
 
     def capture_planning(self) -> ExposureContext:
         """Revalue the portfolio and capture candidates for its current corrective side."""

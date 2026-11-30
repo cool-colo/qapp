@@ -79,6 +79,7 @@ tasks:
     cancellation: existing
 
   normal_execution:
+    sell_exposure_tolerance: "0.10"  # Percentage-point allowance below the formal equity target.
     enabled: true
     priority: 100
     can_preempt: true
