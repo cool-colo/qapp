@@ -214,7 +214,15 @@ async function loadAccounts() {
 function onAccountChanged() {
   invalidateSchedulerAccount();
   if ($("#tab-snapshot.active #snap-trade-loss.active")) loadSnapshotLossDates();
-  if (!state.account) return;
+  if (!state.account) {
+    openingAuctionPending?.controller.abort();
+    openingAuctionPending = null;
+    openingAuctionShown = null;
+    openingAuctionSelected = null;
+    $("#auction-table").replaceChildren();
+    setOpeningAuctionRows([]);
+    return;
+  }
   loadSnapshotDates();
   // Apply the account's configured report window as defaults.
   $("#report-start").value = state.account.report_start || "";
@@ -232,6 +240,7 @@ function refreshActiveTab() {
   if (tab === "snapshot") return; // loadSnapshotDates() already reloads it
   if (tab === "report") loadReport();
   else if (tab === "sigqual") loadSignalQuality();
+  else if (tab === "opening-auction") loadOpeningAuction();
   else if (tab === "series") { if ($("#series-start").value && $("#series-end").value) $("#series-plot").click(); }
   else if (tab === "compare") { if (cmpSeries.length) plotCompare(); }
   else if (tab === "orderexec") { if ($("#oe-code").value.trim()) plotOrderExecution(); }
@@ -293,6 +302,7 @@ function activateNavItem(btn, { load = true } = {}) {
     if (tab === "snapshot" && $("#snap-trade-loss.active")) loadSnapshotLossDates();
     else if (tab === "report") loadReport();
     else if (tab === "sigqual") loadSignalQuality();
+    else if (tab === "opening-auction") loadOpeningAuction();
     else if (tab === "realtime") loadRealtime();
     else if (tab === "stratinfo") loadStratInfo();
     else if (tab === "control") loadControlPage();
@@ -410,8 +420,88 @@ $("#sidebar-toggle").addEventListener("click", () => {
 const IDX_HEAD = '<th class="idx-col">序号</th>';
 const IDX_FOOT = '<td class="idx-col"></td>';
 
+const CSV_TABLE_NAMES = {
+  "snap-asset": "资产快照", "snap-position-table": "持仓快照", "snap-target": "目标快照",
+  "snap-orders": "委托快照", "snap-trades": "成交快照", "snap-signals": "信号快照",
+  "report-table": "收益报表", "auction-table": "集合竞价委托", "sq-table": "信号质量",
+  "orderexec-diagnostics": "委托诊断", "orderexec-events": "委托事件",
+  "orderexec-broker": "券商委托成交", "orderexec-local": "本地委托成交",
+  "rt-position-table": "实时持仓", "rt-asset": "实时资产", "rt-slippage-table": "实时滑点",
+  "rt-order-table": "实时委托", "rt-pending-projection": "待交易买卖汇总", "rt-pending-table": "待交易股票",
+  "si-signals": "策略信号", "si-strategy": "策略信息", "ctrl-log": "交易控制操作",
+  "tgt-table": "策略目标", "sched-tasks": "调度任务", "sched-history": "调度执行历史",
+  "sched-actions": "调度动作", "dqc-checks-table": "数据质量检查",
+  "dqc-samples-table": "数据质量问题明细", "dqc-val-runs-table": "校验运行",
+  "dqc-val-results-table": "校验结果",
+};
+const CSV_COMMON_HEADERS = {
+  trade_date: "交易日", snapshot_type: "快照阶段", signal_date: "信号日期", stock_code: "证券代码",
+  stock_name: "证券名称", total_asset: "总资产", market_value: "持仓市值", cash: "资金余额",
+  available_cash: "可用资金", frozen_cash: "冻结资金", client_order_id: "本地委托编号",
+  venue_order_id: "券商委托编号", trade_id: "成交编号", side: "方向", source: "来源",
+  order_type: "委托类型", price: "价格", limit_price: "限价", open_price: "开盘价",
+  close_price: "收盘价", avg_price: "平均成本", avg_fill_price: "成交均价",
+  volume: "持仓数量", can_use_volume: "可用数量", quantity: "数量", filled_qty: "已成交数量",
+  amount: "成交金额", commission: "手续费", status: "状态", reason: "原因",
+  target_qty: "目标数量", target_weight: "目标权重", current_qty: "当前数量",
+  order_time: "委托时间", trade_time: "成交时间", write_time: "写入时间",
+};
+
+function csvField(value) {
+  let field = value == null ? "" : typeof value === "object" ? JSON.stringify(value) : String(value);
+  if (typeof value === "string" && /^[\s\uFEFF]*[=+\-@＝＋－＠]|^[\t\r\n]/u.test(field)
+      && !/^-\d+(?:\.\d+)?(?:e[+-]?\d+)?$/i.test(field)) {
+    field = "'" + field;
+  }
+  return /[",\r\n]/.test(field) ? '"' + field.replace(/"/g, '""') + '"' : field;
+}
+
+function addCsvButton(container, { id = container.id, date, limit } = {}) {
+  const name = CSV_TABLE_NAMES[id] || id;
+  const toolbar = document.createElement("div");
+  toolbar.className = "table-export";
+  if (limit) {
+    const scope = document.createElement("span");
+    scope.textContent = `本次查询最多 ${limit} 条`;
+    toolbar.append(scope);
+  }
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "ghost";
+  button.textContent = "导出 CSV";
+  button.setAttribute("aria-label", `导出 ${name} CSV`);
+  button.title = "导出当前筛选和排序后的明细";
+  button.disabled = true;
+  toolbar.append(button);
+  container.prepend(toolbar);
+  let getData;
+  button.addEventListener("click", () => {
+    const { headers, rows } = getData();
+    const lines = [headers, ...rows].map((row) => row.map(csvField).join(","));
+    const url = URL.createObjectURL(new Blob(["\uFEFF", lines.join("\r\n"), "\r\n"], {
+      type: "text/csv;charset=utf-8",
+    }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `${name}_${date || shanghaiTodayISO()}.csv`;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+  return (csvData) => {
+    button.disabled = !csvData;
+    getData = csvData;
+  };
+}
+
+function csvDateRange(start, end) {
+  return start === end ? start : `${start}_至_${end}`;
+}
+
 // opts: { columns, linkStock, signCols, headers, intCols, rateCols, weekBandCol,
-//         footerRow, footerFn, footerRowClass, cellFn, noSort, noFilter, onRender }
+//         footerRow, footerFn, footerRowClass, cellFn, noSort, noFilter, onRender,
+//         rowKey, onView, csvDate, csvLimit, csvExclude, emptyText }
 //   footerFn(visibleRows) -> rowObject|null   dynamic footer recomputed per view
 //   cellFn(col, value, row) -> tdHtml|undefined   per-cell override (undefined = default)
 //   rateCols: Set of columns formatted as percentages
@@ -419,6 +509,7 @@ const IDX_FOOT = '<td class="idx-col"></td>';
 //   onRender(el): called after every (re)draw so callers can (re)bind handlers
 function isNumericColFor(c, opts) {
   return isNumericCol(c)
+    || opts.numericCols?.has(c)
     || (opts.intCols && opts.intCols.has(c))
     || (opts.rateCols && opts.rateCols.has(c))
     || RATE_COLS.has(c);
@@ -427,6 +518,7 @@ function isNumericColFor(c, opts) {
 // The string a cell displays — shared by the cell renderer and the filter so
 // what you type against matches what you see.
 function cellDisplay(c, v, opts) {
+  if (opts.displayValue) return opts.displayValue(c, v);
   if (RATE_COLS.has(c) || (opts.rateCols && opts.rateCols.has(c))) return pct(v);
   if (opts.intCols && opts.intCols.has(c) && typeof v === "number") return Math.round(v).toLocaleString();
   return fmt(v);
@@ -445,18 +537,22 @@ function filterActive(f) {
 function passesText(c, v, text, opts) {
   const q = (text || "").trim();
   if (!q) return true;
-  if (isNumericColFor(c, opts) && typeof v === "number") {
-    const m = q.match(/^(>=|<=|>|<|=)\s*(-?\d[\d,]*\.?\d*)$/);
-    if (m) {
-      const n = parseFloat(m[2].replace(/,/g, ""));
-      if (!isNaN(n)) {
-        switch (m[1]) {
-          case ">": return v > n;
-          case ">=": return v >= n;
-          case "<": return v < n;
-          case "<=": return v <= n;
-          case "=": return v === n;
-        }
+  if (isNumericColFor(c, opts)) {
+    const rate = opts.rangeFilters && opts.rateCols?.has(c);
+    const numeric = q.replace(/,/g, "");
+    const expression = rate ? numeric.replace(/%/g, "") : numeric;
+    const value = rate ? v * 100 : v;
+    const range = opts.rangeFilters && expression.match(/^(-?\d+(?:\.\d+)?)\s*\.\.\s*(-?\d+(?:\.\d+)?)$/);
+    if (range) return typeof v === "number" && value >= Number(range[1]) && value <= Number(range[2]);
+    const comparison = expression.match(/^(>=|<=|>|<|=)\s*(-?\d+\.?\d*)$/);
+    if (comparison && typeof v === "number") {
+      const n = Number(comparison[2]);
+      switch (comparison[1]) {
+        case ">": return value > n;
+        case ">=": return value >= n;
+        case "<": return value < n;
+        case "<=": return value <= n;
+        case "=": return value === n;
       }
     }
   }
@@ -473,7 +569,14 @@ function passesFilter(c, v, f, opts) {
 
 function renderTable(container, rows, opts = {}) {
   const el = $(container);
-  if (!rows || rows.length === 0) { el.innerHTML = '<div class="empty">无数据</div>'; return; }
+  const rowDate = rows?.[0]?.trade_date || rows?.[0]?.signal_date;
+  const csvOptions = { date: opts.csvDate || opts.stockInfoDate || rowDate, limit: opts.csvLimit };
+  if (!rows?.length) {
+    el.innerHTML = `<div class="empty">${escapeHtml(opts.emptyText || "无数据")}</div>`;
+    addCsvButton(el, csvOptions);
+    opts.onView?.([]);
+    return;
+  }
   const cols = opts.columns || Object.keys(rows[0]);
   const linkStock = opts.linkStock;
   const signCols = opts.signCols;
@@ -540,6 +643,8 @@ function renderTable(container, rows, opts = {}) {
     `<table><thead><tr class="head-row">${IDX_HEAD}${headCells}</tr></thead>` +
     `<tbody></tbody><tfoot></tfoot></table>`;
   const table = el.querySelector("table");
+  const updateCsvButton = addCsvButton(el, csvOptions);
+  const csvCols = cols.filter((c) => !opts.csvExclude?.includes(c));
 
   function draw() {
     // 1. filter
@@ -559,6 +664,10 @@ function renderTable(container, rows, opts = {}) {
         return String(a).localeCompare(String(b)) * dir;
       });
     }
+    updateCsvButton(view.length && csvCols.length ? () => ({
+      headers: csvCols.map((c) => headers[c] || CSV_COMMON_HEADERS[c] || c),
+      rows: view.map((row) => csvCols.map((c) => row[c])),
+    }) : null);
     // 3. body (+ week bands over the visible rows)
     let band = 0, prevWeek = null;
     table.querySelector("tbody").innerHTML = view.map((row, i) => {
@@ -576,7 +685,8 @@ function renderTable(container, rows, opts = {}) {
       if (el._highlightCodes && el._highlightCodes.has(String(row.stock_code || ""))) {
         rowCls += " classification-match";
       }
-      return `<tr class="${rowCls}"><td class="idx-col">${i + 1}</td>` +
+      const rowKey = opts.rowKey ? ` data-row-key="${escapeHtml(opts.rowKey(row))}"` : "";
+      return `<tr class="${rowCls}"${rowKey}><td class="idx-col">${i + 1}</td>` +
         `${cols.map((c) => cellHtml(c, row[c], row, true)).join("")}</tr>`;
     }).join("");
     // 4. footer (recomputed from the visible rows when a footerFn is given)
@@ -600,6 +710,7 @@ function renderTable(container, rows, opts = {}) {
     // Stock-code menus use delegated handlers; names still open signal charts.
     el.querySelectorAll("a.rlink").forEach((a) => a.addEventListener("click", () => openRline(a.dataset.code)));
     if (opts.onRender) opts.onRender(el);
+    opts.onView?.(view);
   }
 
   // Header click → asc → desc → clear. Clicks on the funnel are excluded so
@@ -669,13 +780,13 @@ function openFilterPopup(th, col, state, opts, draw) {
 
   const checked = cur.values; // Set or null(=all)
   _fpEl.innerHTML =
-    `<input class="fp-text" placeholder="如 >1000 或 文字" value="${(cur.text || "").replace(/"/g, "&quot;")}">` +
+    `<input class="fp-text" placeholder="${opts.rangeFilters && numeric ? "如 ≥ 用 >=，区间用 1..10" : "如 >1000 或 文字"}" value="${escapeHtml(cur.text || "")}">` +
     `<input class="fp-search" placeholder="搜索选项">` +
     `<label class="fp-all"><input type="checkbox" class="fp-all-cb"> (全选)</label>` +
     `<div class="fp-list">` +
     distinct.map((d, i) =>
       `<label data-key="${encodeURIComponent(d.key)}"><input type="checkbox" class="fp-cb" data-i="${i}"` +
-      `${checked === null || checked.has(d.key) ? " checked" : ""}> ${d.key}</label>`).join("") +
+      `${checked === null || checked.has(d.key) ? " checked" : ""}> ${escapeHtml(d.key)}</label>`).join("") +
     `</div>` +
     `<div class="fp-actions">` +
     `<button class="fp-clear">清除</button>` +
@@ -781,7 +892,7 @@ async function loadSnapshot() {
       api("/api/orders", { ...base, date }),
       api("/api/trades", { ...base, date }),
     ]);
-    renderTable("#snap-asset", asset.rows);
+    renderTable("#snap-asset", asset.rows, { csvDate: date });
     const snapTable = $("#snap-position-table");
     snapTable._highlightCodes = null;
     renderTable("#snap-position-table", pos.rows, { linkStock: true, stockInfoDate: date });
@@ -866,6 +977,7 @@ async function loadReport() {
     renderTable("#report-table", rows, {
       columns: columns.filter((c) => !HIDDEN_REPORT_COLS.has(c)),
       headers: REPORT_HEADERS,
+      csvDate: csvDateRange(start, end),
       signCols: REPORT_SIGN_COLS,
       weekBandCol: "week_label",
       footerRow: summary,
@@ -968,6 +1080,252 @@ function buildSignalQualitySummary(rows) {
   return out;
 }
 
+const AUCTION_HEADERS = {
+  trade_date: "日期", decision_time: "决策时刻", stock: "股票", side: "方向", status: "竞价状态",
+  virtual_price: "虚拟价", open_price: "开盘价", limit_price: "限价",
+  open_virtual_bps: "开盘/虚拟 BP", limit_virtual_bps: "限价/虚拟 BP", limit_open_bps: "限价/开盘 BP",
+  virtual_qty: "虚拟量", open_qty: "开盘量", order_qty: "委托量", auction_fill_qty: "竞价成交量",
+  order_virtual_rate: "委托/虚拟 %", fill_open_rate: "成交/开盘 %", auction_fill_rate: "竞价成交率 %",
+  transfer_ms: "传输 ms", to_decision_ms: "至决策 ms",
+  rq_time: "米筐时刻", rq_price: "米筐虚拟价", rq_qty: "米筐虚拟量",
+  rq_unmatched_qty: "米筐未匹配量", rq_unmatched_side: "米筐未匹配方向",
+};
+const AUCTION_RATE_COLS = new Set(["order_virtual_rate", "fill_open_rate", "auction_fill_rate"]);
+const AUCTION_IDENTITY = { decision: "竞价决策", initialized: "委托初始化", broker_time: "券商委托时间" };
+const AUCTION_SCATTER_AXES = { open_qty: "开盘成交量", virtual_qty: "虚拟成交量" };
+const AUCTION_SCATTER_MARKS = {
+  "全成": { symbol: "circle", size: 9 },
+  "部成": { symbol: "emptyDiamond", size: 12 },
+  "未成": { symbol: "path://M0,1.5 L1.5,0 L5,3.5 L8.5,0 L10,1.5 L6.5,5 L10,8.5 L8.5,10 L5,6.5 L1.5,10 L0,8.5 L3.5,5 Z", size: 16 },
+};
+let openingAuctionPending = null;
+let openingAuctionShown = null;
+let openingAuctionVisibleRows = [];
+let openingAuctionSelected = null;
+
+function auctionOrderKey(row) {
+  return JSON.stringify([row.trade_date, row.client_order_id]);
+}
+
+function auctionScatterPoint(row, denominator) {
+  const { side, limit_price: limit, open_price: open, order_qty: quantity } = row;
+  const volume = row[denominator];
+  if (!["买", "卖"].includes(side) || !Object.hasOwn(AUCTION_SCATTER_MARKS, row.status)
+      || ![limit, open, quantity, volume].every((n) => Number.isFinite(n) && n > 0)) return null;
+  const bps = (side === "买" ? limit - open : open - limit) / open * 10000;
+  return {
+    key: auctionOrderKey(row), row,
+    value: [quantity / volume * 100, Math.abs(bps) < 1e-8 ? 0 : bps],
+  };
+}
+
+function auctionScatterYAxis(points) {
+  const maxAbs = points.reduce((max, point) => Math.max(max, Math.abs(point.value[1])), 0);
+  const paddedMax = (maxAbs || 1) * 1.04;
+  const targetStep = paddedMax / 6;
+  const magnitude = 10 ** Math.floor(Math.log10(targetStep));
+  const interval = [1, 2, 2.5, 5, 10].map((factor) => factor * magnitude)
+    .find((step) => step >= targetStep);
+  const max = Math.ceil(paddedMax / interval) * interval;
+  return { min: -max, max, interval };
+}
+
+function focusAuctionOrder({ data }) {
+  if (!data?.key) return;
+  const table = $("#auction-table");
+  const target = Array.from(table.querySelectorAll("tbody tr[data-row-key]"))
+    .find((row) => row.dataset.rowKey === data.key);
+  if (!target) return;
+  table.querySelector("tbody tr.auction-selected")?.classList.remove("auction-selected");
+  openingAuctionSelected = data.key;
+  target.classList.add("auction-selected");
+  target.tabIndex = -1;
+  target.focus({ preventScroll: true });
+  target.scrollIntoView({ block: "center", inline: "nearest", behavior: "smooth" });
+}
+
+function renderOpeningAuctionScatter() {
+  const denominator = $("#auction-x-axis").value;
+  const denominatorName = AUCTION_SCATTER_AXES[denominator];
+  const bySide = { "买": [], "卖": [] };
+  let minX = Infinity, maxX = 0;
+  for (const row of openingAuctionVisibleRows) {
+    const point = auctionScatterPoint(row, denominator);
+    if (!point) continue;
+    bySide[row.side].push(point);
+    minX = Math.min(minX, point.value[0]);
+    maxX = Math.max(maxX, point.value[0]);
+  }
+  for (const [side, selector] of [["买", "#auction-buy-count"], ["卖", "#auction-sell-count"]]) {
+    const points = bySide[side];
+    const counts = { "全成": 0, "未成": 0, "部成": 0 };
+    for (const { row } of points) counts[row.status] += 1;
+    const breakdown = Object.entries(counts).map(([status, count]) => `${status} ${count}`).join(" · ");
+    $(selector).textContent = `${points.length} 笔 · ${breakdown}`;
+  }
+  const omitted = openingAuctionVisibleRows.length - bySide["买"].length - bySide["卖"].length;
+  $("#auction-chart-missing").textContent = omitted ? `${omitted} 笔价量不全，保留在表中` : "";
+  if (typeof echarts === "undefined") {
+    $("#auction-chart-missing").textContent = "图表组件加载失败";
+    return;
+  }
+  for (const [side, id, color] of [
+    ["买", "auction-buy-chart", "#ef5350"], ["卖", "auction-sell-chart", "#26a69a"],
+  ]) {
+    const points = bySide[side];
+    const chart = getChart(id);
+    chart.setOption({
+      animation: false,
+      grid: { left: 62, right: 16, top: 14, bottom: 52 },
+      tooltip: {
+        trigger: "item", confine: true,
+        formatter: ({ data }) => {
+          if (!data?.row) return "";
+          const { row, value: [ratio, bps] } = data;
+          return [
+            `${escapeHtml(row.stock || row.stock_code)} · ${escapeHtml(row.status)}`,
+            `${escapeHtml(row.trade_date)} ${escapeHtml(auctionCellDisplay("decision_time", row.decision_time))}`,
+            `委托 ${fmt(row.order_qty)} 股 · ${denominatorName} ${fmt(row[denominator])} 股`,
+            `委托占比 ${ratio.toFixed(2)}% · 我方竞价成交 ${fmt(row.auction_fill_qty)} 股`,
+            `限价 ${fmt(row.limit_price)} · 开盘价 ${fmt(row.open_price)}`,
+            `有向价差 ${bps > 0 ? "+" : ""}${bps.toFixed(2)} BP`,
+          ].join("<br>");
+        },
+      },
+      xAxis: {
+        type: "log", min: maxX ? minX / 1.25 : 0.1, max: maxX ? maxX * 1.25 : 100,
+        name: `委托量 ÷ ${denominatorName}（对数）`, nameLocation: "middle", nameGap: 32,
+        axisLine: { onZero: false }, axisLabel: { formatter: "{value}%" },
+      },
+      yAxis: {
+        type: "value", ...auctionScatterYAxis(points),
+        name: "限价距开盘（BP）", nameLocation: "middle", nameGap: 43,
+      },
+      graphic: points.length ? [] : [{
+        type: "text", left: "center", top: "middle", silent: true,
+        style: { text: "无可绘制的委托", fill: "#8a94a8" },
+      }],
+      series: Object.entries(AUCTION_SCATTER_MARKS).map(([status, mark], index) => ({
+        name: status, type: "scatter", symbol: mark.symbol, symbolSize: mark.size,
+        data: points.filter((point) => point.row.status === status),
+        itemStyle: { color, opacity: 0.9 }, emphasis: { scale: 1.35 },
+        markLine: index === 0 ? {
+          silent: true, symbol: "none", label: { show: false },
+          lineStyle: { color: "#8a94a8", type: "solid" }, data: [{ yAxis: 0 }],
+        } : undefined,
+      })),
+    }, { notMerge: true });
+    chart.off("click", focusAuctionOrder);
+    chart.on("click", focusAuctionOrder);
+  }
+}
+
+function setOpeningAuctionRows(rows) {
+  openingAuctionVisibleRows = rows;
+  renderOpeningAuctionScatter();
+}
+
+function auctionCellDisplay(column, value) {
+  if (value === null || value === undefined) return "—";
+  if (AUCTION_RATE_COLS.has(column)) return pct(value);
+  if (column === "decision_time" || column === "rq_time") return value.slice(0, 12);
+  if (column.endsWith("_bps")) return value.toFixed(2);
+  if (column.endsWith("_ms")) return value.toFixed(3);
+  return fmt(value);
+}
+
+async function loadOpeningAuction({ background = false } = {}) {
+  if (!state.account) return;
+  const account = accountParams();
+  const endInput = $("#auction-end");
+  const startInput = $("#auction-start");
+  const todayShanghai = shanghaiTodayISO();
+  if (!endInput.value) endInput.value = todayShanghai;
+  if (!startInput.value) {
+    const start = new Date(`${endInput.value}T00:00:00Z`);
+    start.setUTCDate(start.getUTCDate() - 29);
+    startInput.value = start.toISOString().slice(0, 10);
+  }
+  const params = { ...account, start: startInput.value, end: endInput.value };
+  const key = JSON.stringify(params);
+  if (openingAuctionPending?.key === key) return;
+  openingAuctionPending?.controller.abort();
+  const controller = new AbortController();
+  openingAuctionPending = { key, controller };
+  const currentRequest = () => openingAuctionPending?.controller === controller && state.account
+    && account.source === state.source && account.account === state.account.account_id
+    && account.trader === state.account.trader_id;
+  const table = $("#auction-table");
+  if (openingAuctionShown?.key !== key) {
+    table.innerHTML = '<div class="empty">加载中…</div>';
+    openingAuctionShown = null;
+    openingAuctionSelected = null;
+    if (openingAuctionVisibleRows.length) setOpeningAuctionRows([]);
+  }
+  try {
+    const result = await api("/api/opening-auction-orders", params, { signal: controller.signal });
+    if (!currentRequest()) return;
+    const fingerprint = JSON.stringify(result.rows);
+    if (openingAuctionShown?.key === key && openingAuctionShown.fingerprint === fingerprint) return;
+    const rows = result.rows.map((row) => ({
+      ...row, stock: [row.stock_code, row.stock_name].filter(Boolean).join(" "),
+    }));
+    renderTable("#auction-table", rows, {
+      columns: Object.keys(AUCTION_HEADERS), headers: AUCTION_HEADERS,
+      csvDate: csvDateRange(params.start, params.end),
+      rateCols: AUCTION_RATE_COLS, numericCols: new Set(["transfer_ms", "to_decision_ms"]),
+      rangeFilters: true, displayValue: auctionCellDisplay,
+      rowKey: auctionOrderKey,
+      rowClass: (row) => auctionOrderKey(row) === openingAuctionSelected ? "auction-selected" : "",
+      onView: setOpeningAuctionRows,
+      cellFn: (column, value, row) => {
+        const display = escapeHtml(auctionCellDisplay(column, value));
+        if (column === "side") {
+          const color = value === "买" ? "pos" : value === "卖" ? "neg" : "";
+          return `<td class="text ${color}">${display}</td>`;
+        }
+        if (column === "status") {
+          const source = AUCTION_IDENTITY[row.identity_source];
+          const title = [row.client_order_id, source && `识别来源：${source}`].filter(Boolean).join(" · ");
+          return `<td class="text" title="${escapeHtml(title)}">${display}</td>`;
+        }
+        if (column.endsWith("_time")) {
+          return `<td class="text" title="${escapeHtml(value)}">${display}</td>`;
+        }
+        if ((column === "open_price" || column === "open_qty") && row.open_source) {
+          const source = row.open_source === "ods"
+            ? `ODS 写入 ${row.open_capture_time}` : "米筐竞价 tick";
+          return `<td title="${escapeHtml(source)}">${display}</td>`;
+        }
+        const textColumn = ["trade_date", "stock", "rq_unmatched_side"].includes(column);
+        return `<td class="${textColumn ? "text" : ""}">${display}</td>`;
+      },
+    });
+    openingAuctionShown = { key, fingerprint };
+  } catch (error) {
+    if (!currentRequest() || error.name === "AbortError") return;
+    if (openingAuctionShown?.key === key) {
+      if (!background) toast(error.message);
+    }
+    else table.innerHTML = `<div class="empty">${escapeHtml(error.message)}</div>`;
+  } finally {
+    if (openingAuctionPending?.controller === controller) openingAuctionPending = null;
+  }
+}
+
+$("#auction-refresh").addEventListener("click", loadOpeningAuction);
+$("#auction-start").addEventListener("change", loadOpeningAuction);
+$("#auction-end").addEventListener("change", loadOpeningAuction);
+$("#auction-x-axis").addEventListener("change", renderOpeningAuctionScatter);
+setInterval(() => {
+  if (document.hidden || !$("#tab-opening-auction").classList.contains("active")
+      || !$("#auction-auto-refresh").checked) return;
+  const today = shanghaiTodayISO();
+  if ($("#auction-start").value <= today && today <= $("#auction-end").value) {
+    loadOpeningAuction({ background: true });
+  }
+}, 30000);
+
 async function loadSignalQuality() {
   if (!state.account) return;
   if (!hasNodeApi()) { nodeApiHint("#sq-table"); return; }
@@ -988,6 +1346,7 @@ async function loadSignalQuality() {
     renderTable("#sq-table", rows, {
       columns,
       headers: SQ_HEADERS,
+      csvDate: csvDateRange(start, end),
       signCols: SQ_SIGN_COLS,
       intCols: SQ_INT_COLS,
       footerFn: buildSignalQualitySummary,
@@ -1948,19 +2307,20 @@ function renderOrderExecution(payload) {
     assessment: OE_ASSESSMENT[row.assessment] || row.assessment,
     discrepancies: (row.discrepancies || []).join(", "),
   }));
-  renderTable("#orderexec-diagnostics", diagnostics, { defaultSort: {} });
+  const tableOptions = { defaultSort: {}, csvDate: payload.trade_date };
+  renderTable("#orderexec-diagnostics", diagnostics, tableOptions);
   renderTable("#orderexec-events", [
     ...decisions.map((row) => ({ record_type: "decision", ...row })),
     ...payload.local.events.map((row) => ({ record_type: "lifecycle_event", ...row })),
-  ], { defaultSort: {} });
+  ], tableOptions);
   renderTable("#orderexec-broker", [
     ...payload.broker.orders.map((row) => ({ record_type: "order", ...row })),
     ...payload.broker.trades.map((row) => ({ record_type: "trade", ...row })),
-  ], { defaultSort: {} });
+  ], tableOptions);
   renderTable("#orderexec-local", [
     ...payload.local.orders.map((row) => ({ record_type: "order", ...row })),
     ...payload.local.trades.map((row) => ({ record_type: "trade", ...row })),
-  ], { defaultSort: {} });
+  ], tableOptions);
 }
 async function plotOrderExecution() {
   const draw = ++orderExecutionDraw;
@@ -2554,6 +2914,7 @@ function renderRealtime(positions, asset, classifications = {}) {
     intCols: RT_INT_COLS,
     noSort: new Set(["action"]),
     noFilter: new Set(["action"]),
+    csvExclude: ["action"],
     cellFn: (c, v, row) => (c === "action" ? rtActionCell(row) : undefined),
     rowClass: (row) => (row.closed_today ? "closed-today" : ""),
     defaultSort: { col: "volume", dir: "desc" },
@@ -2607,17 +2968,24 @@ function renderRealtimeAssetPie(asset) {
 function renderRealtimeAsset(asset, emptyText = "无资产数据") {
   const el = $("#rt-asset");
   disposeChart(RT_ASSET_PIE_ID);
-  const rows = asset
-    ? RT_ASSET_ROWS
+  const values = asset ? RT_ASSET_ROWS
       .filter(([k]) => asset[k] !== null && asset[k] !== undefined)
-      .map(([k, label]) => `<tr><th class="text">${label}</th><td>${fmt(asset[k])}</td></tr>`)
-      .join("")
-    : "";
-  if (!rows) { el.innerHTML = `<div class="empty">${emptyText}</div>`; return; }
+      .map(([k, label]) => [label, asset[k]]) : [];
+  if (!values.length) {
+    el.innerHTML = `<div class="empty">${emptyText}</div>`;
+    addCsvButton(el);
+    return;
+  }
+  const rows = values.map(([label, value]) =>
+    `<tr><th class="text">${label}</th><td>${fmt(value)}</td></tr>`).join("");
   const acct = asset.account ? `<caption class="text">资金账号 ${asset.account}</caption>` : "";
   el.innerHTML =
     `<div class="asset-split"><table class="kv-asset">${acct}<tbody>${rows}</tbody></table>` +
     `<div id="${RT_ASSET_PIE_ID}" class="asset-pie"></div></div>`;
+  addCsvButton(el)(() => ({
+    headers: ["指标", "金额", "资金账号"],
+    rows: values.map(([label, value]) => [label, value, asset.account]),
+  }));
   renderRealtimeAssetPie(asset);
 }
 
@@ -2789,12 +3157,26 @@ function renderPendingTradeProjection(payload) {
   if (!payload || !payload.trades || payload.trades.length === 0) {
     $("#rt-pending-table").innerHTML = "";
     el.innerHTML = '<div class="empty">当前目标已全部达成，无待交易股票</div>';
+    addCsvButton(el);
     return;
   }
   const buy = payload.buy || {};
   const sell = payload.sell || {};
   const total = payload.total || {};
   const lossClass = (value) => value > 0 ? "pos" : value < 0 ? "neg" : "";
+  const comparisonHeaders = ["指标", "买入", "卖出", "汇总结果"];
+  const comparisonRows = [
+    ["待交易股票", buy.stock_count || 0, sell.stock_count || 0, total.stock_count || 0],
+    ["开盘价执行金额", buy.open_amount, sell.open_amount, total.open_net_cash],
+    ["现价执行金额", buy.current_amount, sell.current_amount, total.current_net_cash],
+    ["相对开盘损失", buy.loss_amount, sell.loss_amount, total.loss_amount],
+  ];
+  const resultNotes = [" 只（合计）", "（买入－卖出）", "（买入－卖出）", "（合计）"];
+  const comparisonBody = comparisonRows.map(([label, ...values], rowIndex) =>
+    `<tr><th class="text">${label}</th>${values.map((value, colIndex) => {
+      const suffix = colIndex === 2 ? resultNotes[rowIndex] : rowIndex === 0 ? " 只" : "";
+      return `<td class="${rowIndex === 3 ? lossClass(value) : ""}">${fmt(value)}${suffix}</td>`;
+    }).join("")}</tr>`).join("");
   const snapshotTime = payload.snapshot_time
     ? new Date(payload.snapshot_time).toLocaleTimeString()
     : "—";
@@ -2811,13 +3193,8 @@ function renderPendingTradeProjection(payload) {
     `<div class="pending-section-title">买卖汇总对比</div>` +
     `<div class="pending-comparison-wrap">
        <table class="pending-comparison">
-         <thead><tr><th class="text">指标</th><th class="pending-buy">买入</th><th class="pending-sell">卖出</th><th>汇总结果</th></tr></thead>
-         <tbody>
-           <tr><th class="text">待交易股票</th><td>${buy.stock_count || 0} 只</td><td>${sell.stock_count || 0} 只</td><td>${total.stock_count || 0} 只（合计）</td></tr>
-           <tr><th class="text">开盘价执行金额</th><td>${fmt(buy.open_amount)}</td><td>${fmt(sell.open_amount)}</td><td>${fmt(total.open_net_cash)}（买入－卖出）</td></tr>
-           <tr><th class="text">现价执行金额</th><td>${fmt(buy.current_amount)}</td><td>${fmt(sell.current_amount)}</td><td>${fmt(total.current_net_cash)}（买入－卖出）</td></tr>
-           <tr><th class="text">相对开盘损失</th><td class="${lossClass(buy.loss_amount)}">${fmt(buy.loss_amount)}</td><td class="${lossClass(sell.loss_amount)}">${fmt(sell.loss_amount)}</td><td class="${lossClass(total.loss_amount)}">${fmt(total.loss_amount)}（合计）</td></tr>
-         </tbody>
+         <thead><tr><th class="text">${comparisonHeaders[0]}</th><th class="pending-buy">${comparisonHeaders[1]}</th><th class="pending-sell">${comparisonHeaders[2]}</th><th>${comparisonHeaders[3]}</th></tr></thead>
+         <tbody>${comparisonBody}</tbody>
        </table>
      </div>` +
     `<div class="pending-section-title">总损失</div>` +
@@ -2841,6 +3218,9 @@ function renderPendingTradeProjection(payload) {
     `<div class="pending-loss-note">正损失表示按现价执行比按开盘价执行更差；` +
       `比例分母为全部待买与待卖股票的总交易金额，不做买卖金额抵消。</div>`;
 
+  addCsvButton(el.querySelector(".pending-comparison-wrap"), {
+    id: el.id, date: payload.trade_date,
+  })(() => ({ headers: comparisonHeaders, rows: comparisonRows }));
   renderTable("#rt-pending-table", payload.trades, {
     columns: [
       "side", "signal_rank", "stock_code", "name", "current_qty", "target_qty", "trade_qty",
@@ -3754,6 +4134,7 @@ async function loadDqcChecks() {
     renderTable("#dqc-checks-table", res.rows || [], {
       columns: DQC_CHECK_COLS,
       headers: DQC_CHECK_HEADERS,
+      csvDate: dqcChecksDate,
       intCols: new Set(["checked_count", "issue_count"]),
       rateCols: new Set(["issue_rate"]),
       // status / severity → colored chip; rule_id → clickable to drill into the rule.
@@ -3901,13 +4282,14 @@ async function loadDqcSamples(rule_id, as_of_date) {
     // Scope samples to the table selected in 最新运行检查 (the samples originate from that
     // section). 'all' → no filter (every table's samples); the server ignores 'all' too.
     const table = $("#dqc-checks-table-sel").value || undefined;
-    const res = await api("/api/dqc/samples", { rule_id, as_of_date, limit: 500, table });
+    const limit = 500;
+    const res = await api("/api/dqc/samples", { rule_id, as_of_date, limit, table });
     const rows = res.rows || [];
     if (rows.length === 0) {
       // Metric-level rules (drift / row-count / bounds) have no offending-row samples — that
       // is expected, not an error. Say so explicitly rather than a bare "无数据".
       hint.textContent = `规则 ${rule_id}（${as_of_date}）· 无逐行样本（该检查为指标级，无问题明细行）`;
-      $("#dqc-samples-table").innerHTML = '<div class="empty">该规则无逐行样本</div>';
+      renderTable("#dqc-samples-table", [], { csvDate: as_of_date, csvLimit: limit, emptyText: "该规则无逐行样本" });
       return;
     }
     hint.textContent = `规则 ${rule_id}（${as_of_date}）· ${rows.length} 条`;
@@ -3929,6 +4311,9 @@ async function loadDqcSamples(rule_id, as_of_date) {
     renderTable("#dqc-samples-table", rows, {
       columns,
       headers: { ...DQC_SAMPLE_HEADERS, __sql: "调查" },
+      csvDate: as_of_date,
+      csvLimit: limit,
+      csvExclude: ["__sql"],
       rateCols: new Set(["rel_diff", "relative_change"]),
       defaultSort: isDrift ? { col: "z_score", dir: "desc" } : undefined,
       noSort: new Set(["__sql", "expression"]),
@@ -4010,6 +4395,7 @@ async function loadValidation() {
     const runs = await api("/api/dqc/validation/runs", { start, end });
     renderTable("#dqc-val-runs-table", runs.rows || [], {
       columns: DQC_VAL_RUN_COLS, headers: DQC_VAL_RUN_HEADERS,
+      csvDate: csvDateRange(start, end), csvLimit: 2000,
       cellFn: chip, rowClass: failRow, defaultSort: {},
     });
   } catch (e) { toast(e.message); $("#dqc-val-runs-table").innerHTML = '<div class="empty">无数据</div>'; }
@@ -4017,6 +4403,7 @@ async function loadValidation() {
     const results = await api("/api/dqc/validation/results", { start, end });
     renderTable("#dqc-val-results-table", results.rows || [], {
       columns: DQC_VAL_RESULT_COLS, headers: DQC_VAL_RESULT_HEADERS,
+      csvDate: csvDateRange(start, end), csvLimit: 2000,
       intCols: new Set(["issue_count"]),
       rateCols: new Set(["issue_rate"]),
       cellFn: chip, rowClass: failRow, defaultSort: {},

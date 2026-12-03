@@ -160,6 +160,7 @@
     renderTable("#sched-tasks", data.tasks, {
       columns: ["task_id", "enabled", "priority", "trigger", "executed_count", "last_state", "details"],
       headers: { task_id: "任务", enabled: "开关", priority: "优先级", trigger: "触发与窗口", executed_count: "执行次数", last_state: "最近状态", details: "配置详情" },
+      csvExclude: ["details"],
       intCols: new Set(["priority", "executed_count"]),
       cellFn: (column, value, row) => {
         if (column === "task_id") return `<td class="text sched-task-cell">${taskName(value)}${row.builtin ? '<small>内置任务</small>' : ""}</td>`;
@@ -178,6 +179,7 @@
     renderTable("#sched-actions", data.actions, {
       columns: ["sequence", "time", "task_id", "run_id", "action", "reason", "details"],
       headers: { sequence: "动作序号", time: "时间", task_id: "任务", run_id: "实例", action: "调度动作", reason: "原因", details: "上下文" },
+      csvExclude: ["details"],
       intCols: new Set(["sequence"]),
       cellFn: (column, value, row) => {
         if (column === "time") return `<td class="text sched-time">${time(value)}</td>`;
@@ -195,10 +197,11 @@
     const rows = data.history.filter(r => (!task || r.task_id === task) && (!state || r.state === state));
     document.querySelector("#sched-history-note").textContent =
       `本次节点运行共执行 ${data.history_total} 次；展示最近 ${data.history.length} 次中的 ${rows.length} 条。时间未知显示 —，未获准的排队任务不计入执行次数。`;
-    if (!rows.length) { document.querySelector("#sched-history").innerHTML = '<div class="sched-empty compact">暂无符合条件的执行记录</div>'; return; }
     renderTable("#sched-history", rows, {
       columns: ["task_id", "run_id", "state", "started_at", "finished_at", "reason", "details"],
       headers: { task_id: "任务", run_id: "实例", state: "执行状态", started_at: "开始时间", finished_at: "结束时间", reason: "当前 / 最终原因", details: "结果与清理" },
+      csvExclude: ["details"],
+      emptyText: "暂无符合条件的执行记录",
       cellFn: (column, value, row) => {
         if (column === "task_id") return `<td class="text">${taskName(value)}</td>`;
         if (column === "state") return `<td>${badge(value)}</td>`;

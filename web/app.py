@@ -20,6 +20,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from web import change_records, compare_presets
+from web import opening_auction_report
 from web import order_execution_report
 from web import trade_loss_report
 from web.scheduler_report import build_scheduler_report
@@ -410,6 +411,27 @@ def get_trades(
         params,
     )
     return {"rows": data.attach_names(jsonable_rows(rows))}
+
+
+@app.get("/api/opening-auction-orders")
+def get_opening_auction_orders(
+    source: str,
+    account: str,
+    trader: str,
+    start: date | None = None,
+    end: date | None = None,
+    data: DataAccess = Depends(get_data),
+) -> dict[str, Any]:
+    try:
+        rows = opening_auction_report.query_opening_auction_orders(
+            _mysql(data, source), data.clickhouse,
+            account=account, trader=trader, start=start, end=end,
+        )
+        return {"rows": data.attach_names(rows)}
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 @app.get("/api/order-execution")

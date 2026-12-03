@@ -37,6 +37,7 @@
           <button class="nav-item nav-parent" data-tab="offline">离线报表</button>
           <button class="nav-item nav-sub" data-tab="report"  data-sub="report">收益报表</button>
           <button class="nav-item nav-sub" data-tab="sigqual" data-sub="sigqual">信号质量</button>
+          <button class="nav-item nav-sub" data-tab="opening-auction" data-sub="opening-auction">集合竞价</button>
         </div>
         <div class="nav-group" data-group="dqc">
           <button class="nav-item nav-parent" data-tab="dqc">数据质量</button>
@@ -136,6 +137,43 @@
           </div>
         </div>
         <div id="sq-table" class="table-wrap"></div>
+      </section>
+
+      <section id="tab-opening-auction" class="tab-panel">
+        <div class="subbar">
+          <div class="subbar-controls">
+            <label>起 <input type="date" id="auction-start" /></label>
+            <label>止 <input type="date" id="auction-end" /></label>
+            <button id="auction-refresh">刷新</button>
+            <label class="inline"><input type="checkbox" id="auction-auto-refresh" checked /> 自动刷新</label>
+          </div>
+        </div>
+        <div id="auction-table" class="table-wrap"></div>
+        <section class="auction-chart-section" aria-label="集合竞价散点图">
+          <div class="subbar-controls">
+            <label>横轴
+              <select id="auction-x-axis">
+                <option value="open_qty" selected>委托量 ÷ 开盘成交量</option>
+                <option value="virtual_qty">委托量 ÷ 虚拟成交量</option>
+              </select>
+            </label>
+            <span class="hint">负 BP 对我方有利 · 点击散点定位委托</span>
+          </div>
+          <div class="auction-chart-legend">
+            <span>● 全成</span><span>◇ 部成</span><span>× 未成</span>
+            <span id="auction-chart-missing"></span>
+          </div>
+          <div class="auction-charts">
+            <div>
+              <h3><strong class="pos">买单</strong> <span id="auction-buy-count"></span></h3>
+              <div id="auction-buy-chart" class="chart" aria-label="买单限价距开盘价"></div>
+            </div>
+            <div>
+              <h3><strong class="neg">卖单</strong> <span id="auction-sell-count"></span></h3>
+              <div id="auction-sell-chart" class="chart" aria-label="卖单限价距开盘价"></div>
+            </div>
+          </div>
+        </section>
       </section>
 
       <!-- ============ Time series tab ============ -->

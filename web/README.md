@@ -58,6 +58,18 @@ A local, read-only dashboard for the live trading data this repo persists:
   `ricequant_index_minute_realtime.close` is compared with the previous trading
   day's daily close. Daily, weekly, period totals and return charts share this
   benchmark; unavailable prices leave benchmark/excess values blank.
+- **离线报表 → 集合竞价** — opening-auction orders by account and date, with
+  decision timing, the archived subscription book, open price and volume, and
+  the last RiceQuant tick before the decision. All fields are visible and
+  independently sortable and filterable. Fill quantities, completion, and
+  statuses 全成 / 部成 / 未成 use actual trades from 09:25 up to 09:30,
+  excluding 09:30 itself.
+  If the current date lacks a RiceQuant opening result, the report uses the
+  ODS snapshot's opening price and share volume from the 09:25 exchange tick.
+  The buy and sell scatter plots follow the table filters. Switch the horizontal
+  axis between opening and indicative volume, hover to inspect the inputs,
+  and click a point to focus its order. A visible report that includes today
+  refreshes every 30 seconds while auto-refresh is enabled.
 - **随时间** — time series: pick one or more metrics from a checkbox list (asset
   columns or return-report columns) and a date range; x = date, one line per selected
   column. Rate columns move to a right-hand % axis when mixed with magnitude columns,

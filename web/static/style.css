@@ -189,6 +189,11 @@ button:disabled:hover { filter: none; }
 .si-chip-sep { width: 1px; align-self: stretch; background: #24314c; margin: 2px 2px; }
 
 .table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 6px; }
+.table-export {
+  position: sticky; left: 0; display: flex; align-items: center; justify-content: flex-end;
+  gap: 8px; padding: 5px 8px; color: var(--muted); font-size: 12px;
+}
+.table-export button { padding: 3px 9px; font-size: 12px; white-space: nowrap; }
 table { border-collapse: collapse; width: 100%; font-size: 12px; white-space: nowrap; }
 th, td { padding: 5px 9px; text-align: right; border-bottom: 1px solid var(--border); }
 th { background: var(--panel-2); color: var(--muted); position: sticky; top: 0; text-align: right; }
@@ -401,6 +406,13 @@ a.rlink:hover { text-decoration: underline; }
 
 .chart { width: calc(100% - 40px); height: 460px; margin: 16px 20px; background: var(--panel); border-radius: 6px; }
 .chart-tall { height: 620px; }
+.auction-chart-section { padding: 12px 18px; }
+.auction-charts { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
+.auction-charts h3 { margin: 10px 0 5px; font-size: 13px; }
+.auction-charts h3 span, .auction-chart-legend { color: var(--muted); font-size: 12px; }
+.auction-charts .chart { width: 100%; height: 380px; margin: 0; }
+.auction-chart-legend { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 8px; }
+#auction-table tr.auction-selected > td { background: #20355c; box-shadow: inset 0 1px var(--accent), inset 0 -1px var(--accent); }
 .orderexec-note { margin: -4px 20px 12px; color: var(--muted); font-size: 12px; }
 .section-heading { margin: 14px 20px 6px; color: var(--text); font-size: 14px; }
 .orderexec-tables {
