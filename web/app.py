@@ -258,17 +258,19 @@ def list_dates(
         "live_asset_snapshot",
         "live_position_snapshot",
         "live_target_portfolio",
+        "live_target_plan",
         "live_order",
         "live_trade",
     }
     if table not in allowed:
         raise HTTPException(status_code=400, detail=f"table must be one of {sorted(allowed)}")
     mysql = _mysql(data, source)
+    status_filter = "AND status = 'committed'" if table == "live_target_plan" else ""
     rows = mysql.query(
         f"""
         SELECT DISTINCT trade_date
         FROM {table}
-        WHERE {_ACCOUNT_KEYS}
+        WHERE {_ACCOUNT_KEYS} {status_filter}
         ORDER BY trade_date DESC
         """,
         {"account_id": account, "trader_id": trader},
@@ -1607,6 +1609,33 @@ def realtime_trade_loss(
     request_id: str | None = None,
 ) -> dict[str, Any]:
     """Latest targets minus preopen holdings valued at each realtime minute close."""
+    day = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+    return _trade_loss(data, source, account, trader, day, request_id, historical=False)
+
+
+@app.get("/api/snapshot/trade-loss")
+def snapshot_trade_loss(
+    source: str,
+    account: str,
+    trader: str,
+    trade_date: date,
+    data: DataAccess = Depends(get_data),
+    request_id: str | None = None,
+) -> dict[str, Any]:
+    """Compare a selected day's committed plan against historical minute closes."""
+    return _trade_loss(data, source, account, trader, trade_date.isoformat(), request_id, historical=True)
+
+
+def _trade_loss(
+    data: DataAccess,
+    source: str,
+    account: str,
+    trader: str,
+    day: str,
+    request_id: str | None,
+    *,
+    historical: bool,
+) -> dict[str, Any]:
     try:
         payload = trade_loss_report.query_minute_trade_loss(
             _mysql(data, source),
@@ -1614,7 +1643,8 @@ def realtime_trade_loss(
             request_id=request_id,
             account=account,
             trader=trader,
-            trading_date=datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat(),
+            trading_date=day,
+            historical=historical,
         )
         payload["trades"] = data.attach_names(payload["trades"])
         return payload

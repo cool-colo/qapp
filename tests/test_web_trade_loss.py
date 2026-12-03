@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 from contextlib import closing
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
@@ -11,7 +11,7 @@ import pytest
 
 import json
 
-from web.app import realtime_trade_loss
+from web.app import list_dates, realtime_trade_loss, snapshot_trade_loss
 from web.trade_loss_report import (
     build_minute_trade_loss,
     build_preopen_trade_book,
@@ -293,6 +293,52 @@ def test_endpoint_uses_shanghai_day_and_source_without_a_node_api():
     assert result["trade_date"] == "2026-11-13"
     assert result["stock_count"] == 3
     assert result["trades"][0]["stock_name"] == "测试股票"
+
+
+def test_snapshot_endpoint_uses_selected_date_and_plan_with_historical_minutes():
+    class SnapshotData:
+        clickhouse = FakeClickHouse()
+        reader = FakeMySql()
+
+        def mysql(self, source):
+            assert source == "simulation"
+            return self.reader
+
+        def attach_names(self, rows):
+            return rows
+
+    data = SnapshotData()
+    result = snapshot_trade_loss("simulation", "A1", "T1", date(2026, 11, 13), data, request_id="p1")
+
+    assert result["trade_date"] == "2026-11-13"
+    assert result["selected_request_id"] == "p1"
+    assert result["points"][0]["loss_bps"] == 1000.0
+    assert all(params["trade_date"] == "2026-11-13" for _, params in data.reader.calls)
+    sql, = data.clickhouse.calls
+    assert "FROM ricequant_stock_minute\n" in sql
+    assert "trading_date = toDate32('2026-11-13')" in sql
+    assert "'000001.XSHE'" in sql and "'600000.XSHG'" in sql
+    assert "'300001.XSHE'" not in sql
+    assert "received_at" not in sql
+
+
+def test_planning_dates_are_scoped_to_committed_plans_for_the_account():
+    class PlanDatesData:
+        def mysql(self, source):
+            assert source == "simulation"
+            return self
+
+        def query(self, sql, params):
+            assert "SELECT DISTINCT trade_date" in sql
+            assert "FROM live_target_plan" in sql and "status = 'committed'" in sql
+            assert "account_id = %(account_id)s AND trader_id = %(trader_id)s" in sql
+            assert "ORDER BY trade_date DESC" in sql
+            assert params == {"account_id": "A1", "trader_id": "T1"}
+            return [{"trade_date": date(2026, 11, 13)}]
+
+    assert list_dates("simulation", "A1", "T1", "live_target_plan", PlanDatesData()) == {
+        "dates": ["2026-11-13"],
+    }
 
 
 def test_stock_weights_include_both_sides_and_contributions_sum_to_total():

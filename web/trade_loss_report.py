@@ -54,9 +54,24 @@ def build_preopen_trade_book(
     return trades
 
 
-def minute_loss_query(stock_codes: list[str], trading_date: str) -> str:
+def minute_loss_query(stock_codes: list[str], trading_date: str, *, historical: bool = False) -> str:
     day = date.fromisoformat(trading_date).isoformat()
     symbols = ", ".join(quote_literal(ricequant_order_book_id(code)) for code in stock_codes)
+    sessions = f"""(
+        datetime BETWEEN toDateTime64('{day} 09:30:00', 3, 'Asia/Shanghai')
+                     AND toDateTime64('{day} 11:30:00', 3, 'Asia/Shanghai')
+        OR datetime BETWEEN toDateTime64('{day} 13:00:00', 3, 'Asia/Shanghai')
+                        AND toDateTime64('{day} 15:00:00', 3, 'Asia/Shanghai')
+    )"""
+    if historical:
+        return f"""
+        SELECT order_book_id, toString(datetime) AS ts, open, close
+        FROM ricequant_stock_minute
+        WHERE trading_date = toDate32({quote_literal(day)})
+          AND order_book_id IN ({symbols})
+          AND {sessions}
+        ORDER BY datetime, order_book_id
+        """
     # Take the entire latest observation, including NULLs, from this append-only
     # stream. Separate argMax(open) / argMax(close) would mix observation versions.
     return f"""
@@ -69,12 +84,7 @@ def minute_loss_query(stock_codes: list[str], trading_date: str) -> str:
         FROM ricequant_stock_minute_realtime
         WHERE trade_date = toDate({quote_literal(day)})
           AND order_book_id IN ({symbols})
-          AND (
-              datetime BETWEEN toDateTime64('{day} 09:30:00', 3, 'Asia/Shanghai')
-                           AND toDateTime64('{day} 11:30:00', 3, 'Asia/Shanghai')
-              OR datetime BETWEEN toDateTime64('{day} 13:00:00', 3, 'Asia/Shanghai')
-                              AND toDateTime64('{day} 15:00:00', 3, 'Asia/Shanghai')
-          )
+          AND {sessions}
           AND datetime <= now64(3, 'Asia/Shanghai')
           AND received_at <= now64(6, 'Asia/Shanghai')
         GROUP BY order_book_id, datetime
@@ -232,6 +242,7 @@ def query_minute_trade_loss(
     trader: str,
     trading_date: str,
     request_id: str | None = None,
+    historical: bool = False,
 ) -> dict[str, Any]:
     day = date.fromisoformat(trading_date).isoformat()
     params = {"account_id": account, "trader_id": trader, "trade_date": day}
@@ -277,7 +288,7 @@ def query_minute_trade_loss(
             return result
     trades = build_preopen_trade_book(targets, positions)
     minutes = clickhouse.query(minute_loss_query(
-        [row["stock_code"] for row in trades], day,
+        [row["stock_code"] for row in trades], day, historical=historical,
     )) if trades else []
     result.update(build_minute_trade_loss(trades, minutes))
     result["status"] = "ok" if trades else "no_trades"

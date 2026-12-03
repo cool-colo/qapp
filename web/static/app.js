@@ -213,6 +213,7 @@ async function loadAccounts() {
 
 function onAccountChanged() {
   invalidateSchedulerAccount();
+  if ($("#tab-snapshot.active #snap-trade-loss.active")) loadSnapshotLossDates();
   if (!state.account) return;
   loadSnapshotDates();
   // Apply the account's configured report window as defaults.
@@ -289,7 +290,8 @@ function activateNavItem(btn, { load = true } = {}) {
   if (tab === "dqc") showDqcSub(btn.dataset.sub || "systematic");
   saveActiveNav(btn);
   if (load) {
-    if (tab === "report") loadReport();
+    if (tab === "snapshot" && $("#snap-trade-loss.active")) loadSnapshotLossDates();
+    else if (tab === "report") loadReport();
     else if (tab === "sigqual") loadSignalQuality();
     else if (tab === "realtime") loadRealtime();
     else if (tab === "stratinfo") loadStratInfo();
@@ -352,6 +354,10 @@ $$(".subtab").forEach((btn) => {
     $$(".sub-panel").forEach((p) => p.classList.remove("active"));
     btn.classList.add("active");
     $(`#snap-${btn.dataset.sub}`).classList.add("active");
+    const showLoss = btn.dataset.sub === "trade-loss";
+    $("#snap-controls").hidden = showLoss;
+    $("#snap-loss-date-controls").hidden = !showLoss;
+    if (showLoss) loadSnapshotLossDates();
     setTimeout(resizeCharts, 0);
   });
 });
@@ -2869,31 +2875,30 @@ function renderPendingTradeProjection(payload) {
   });
 }
 
-const minuteLossView = { key: null, selected: new Set(), payload: null };
 const STOCK_LINE_COLORS = ["#4c8dff", "#26a69a", "#ef5350", "#ab8bea", "#f4a261", "#6ec6d5", "#e78ac3", "#a6d854", "#e5c494", "#80b1d3"];
-function updateLossStockPicker(payload) {
+function updateLossStockPicker(view, payload) {
   const stocks = payload ? payload.stock_series || [] : [];
   const names = new Map((payload ? payload.trades || [] : []).map((trade) => [trade.stock_code, trade.stock_name || trade.name || ""]));
-  $("#rt-loss-stocks-panel").innerHTML = `<div class="ms-list">${stocks.map((stock) =>
-    `<label class="ms-opt"><input type="checkbox" value="${escapeHtml(stock.stock_code)}" ${minuteLossView.selected.has(stock.stock_code) ? "checked" : ""}/>` +
+  view.el("loss-stocks-panel").innerHTML = `<div class="ms-list">${stocks.map((stock) =>
+    `<label class="ms-opt"><input type="checkbox" value="${escapeHtml(stock.stock_code)}" ${view.selected.has(stock.stock_code) ? "checked" : ""}/>` +
     `<span>${stock.side === "BUY" ? "买入" : "卖出"} ${escapeHtml(names.get(stock.stock_code) || "")} ${escapeHtml(stock.stock_code)}` +
     `<small>计划 ${fmt(stock.trade_qty)} 股 · 权重 ${pct(stock.weight)}</small></span></label>`
   ).join("")}</div><div class="ms-actions"><button type="button" data-act="all">全选</button><button type="button" data-act="none">清空</button></div>`;
-  $("#rt-loss-stocks-toggle").textContent = `展示股票 ${stocks.filter((stock) => minuteLossView.selected.has(stock.stock_code)).length}/${stocks.length}`;
+  view.el("loss-stocks-toggle").textContent = `展示股票 ${stocks.filter((stock) => view.selected.has(stock.stock_code)).length}/${stocks.length}`;
 }
 
-function renderMinuteTradeLoss(payload, error = null) {
-  const chart = getChart("rt-trade-loss-chart");
-  const meta = $("#rt-trade-loss-meta");
+function renderMinuteTradeLoss(view, payload, message = null) {
+  const chart = getChart(view.el("trade-loss-chart").id);
+  const meta = view.el("trade-loss-meta");
   const key = payload && state.account
-    ? `${state.source}|${accountKey(state.account)}|${payload.trade_date}|${(payload.target_versions || []).join(",")}`
+    ? `${state.source}|${accountKey(state.account)}|${payload.trade_date}|${payload.selected_request_id}`
     : null;
-  const sameBook = key === minuteLossView.key;
-  if (!sameBook || !(minuteLossView.payload?.stock_series || []).length) minuteLossView.selected = new Set((payload ? payload.stock_series || [] : []).map((stock) => stock.stock_code));
-  minuteLossView.key = key;
-  minuteLossView.payload = payload;
-  updateLossStockPicker(payload);
-  const raw = $("#rt-loss-raw").checked, weighted = $("#rt-loss-weighted").checked;
+  const sameBook = key === view.key;
+  if (!sameBook || !(view.payload?.stock_series || []).length) view.selected = new Set((payload ? payload.stock_series || [] : []).map((stock) => stock.stock_code));
+  view.key = key;
+  view.payload = payload;
+  updateLossStockPicker(view, payload);
+  const raw = view.el("loss-raw").checked, weighted = view.el("loss-weighted").checked;
   const statusMessages = {
     missing_preopen_target: "暂无当天目标快照",
     missing_preopen_positions: "暂无当天 09:24 before_auction 持仓快照",
@@ -2902,18 +2907,17 @@ function renderMinuteTradeLoss(payload, error = null) {
   const points = payload ? payload.points || [] : [];
   const stocks = payload ? payload.stock_series || [] : [];
   const hasValues = points.some((point) => point.loss_bps !== null) || stocks.some((stock) =>
-    minuteLossView.selected.has(stock.stock_code) && stock.points.some((point) =>
+    view.selected.has(stock.stock_code) && stock.points.some((point) =>
       raw && point.price_change_bps !== null || weighted && point.weighted_loss_bps !== null));
-  if (error || !payload || statusMessages[payload.status] || !hasValues) {
+  if (message || !payload || statusMessages[payload.status] || !hasValues) {
     meta.textContent = payload
       ? `交易日 ${payload.trade_date} · 固定清单 ${payload.stock_count} 只`
       : "";
     const missing = payload ? payload.missing_open_stock_codes || [] : [];
     if (missing.length) meta.textContent += ` · 缺少开盘价：${missing.join("、")}`;
-    const message = error || (payload && statusMessages[payload.status]) ||
-      (missing.length ? "缺少计划交易股票开盘价" :
-        points.length ? "分钟行情未覆盖全部计划交易股票" : "暂无当天实时分钟行情");
-    chart.setOption({ title: { text: message, left: "center", top: "center", textStyle: { fontSize: 14, color: "#9ca3af" } } }, true);
+    const title = message || (payload && statusMessages[payload.status]) ||
+      (!points.length ? view.noMinutesMessage : missing.length ? "缺少计划交易股票开盘价" : "分钟行情未覆盖全部计划交易股票");
+    chart.setOption({ title: { text: title, left: "center", top: "center", textStyle: { fontSize: 14, color: "#9ca3af" } } }, true);
     return;
   }
   const latest = points.filter((point) => point.loss_bps !== null).at(-1);
@@ -2931,7 +2935,7 @@ function renderMinuteTradeLoss(payload, error = null) {
   const details = new Map();
   const names = new Map((payload.trades || []).map((trade) => [trade.stock_code, trade.stock_name || trade.name || ""]));
   stocks.forEach((stock, index) => {
-    if (!minuteLossView.selected.has(stock.stock_code)) return;
+    if (!view.selected.has(stock.stock_code)) return;
     const label = `${names.get(stock.stock_code) || ""} ${stock.stock_code} ${stock.side === "BUY" ? "买" : "卖"}`.trim();
     const color = STOCK_LINE_COLORS[index % STOCK_LINE_COLORS.length];
     for (const [enabled, field, suffix, axis] of [[raw, "price_change_bps", "价格变动", 1], [weighted, "weighted_loss_bps", "加权贡献", 0]]) {
@@ -2979,26 +2983,49 @@ function renderMinuteTradeLoss(payload, error = null) {
   }, true);
 }
 
-$("#rt-loss-stocks-toggle").addEventListener("click", (event) => {
-  event.stopPropagation(); $("#rt-loss-stocks-ms").classList.toggle("open");
+function createMinuteLossView(prefix, noMinutesMessage, reload) {
+  const template = $("#minute-loss-template").content.cloneNode(true);
+  template.querySelectorAll("[data-loss-id]").forEach((el) => { el.id = `${prefix}-${el.dataset.lossId}`; });
+  $(`#${prefix}-loss-view`).append(template);
+  const view = {
+    el: (id) => $(`#${prefix}-${id}`),
+    noMinutesMessage,
+    key: null,
+    selected: new Set(),
+    payload: null,
+    scope: null,
+    revision: 0,
+  };
+  view.el("loss-plan").addEventListener("change", reload);
+  const picker = view.el("loss-stocks-ms");
+  const panel = view.el("loss-stocks-panel");
+  const redraw = () => {
+    if (view.payload) renderMinuteTradeLoss(view, view.payload);
+  };
+  view.el("loss-stocks-toggle").addEventListener("click", () => picker.classList.toggle("open"));
+  panel.addEventListener("change", () => {
+    view.selected = new Set(Array.from(panel.querySelectorAll("input:checked"), (input) => input.value));
+    redraw();
+  });
+  panel.addEventListener("click", (event) => {
+    const act = event.target.dataset.act;
+    if (!act) return;
+    event.preventDefault();
+    view.selected = new Set(act === "all" ? (view.payload?.stock_series || []).map((stock) => stock.stock_code) : []);
+    redraw();
+  });
+  view.el("loss-raw").addEventListener("change", redraw);
+  view.el("loss-weighted").addEventListener("change", redraw);
+  document.addEventListener("click", (event) => {
+    if (!event.composedPath().includes(picker)) picker.classList.remove("open");
+  });
+  return view;
+}
+
+const realtimeLossView = createMinuteLossView("rt", "暂无当天实时分钟行情", () => {
+  if (state.account) loadMinuteTradeLoss(realtimeLossView, "/api/realtime/trade-loss", accountParams());
 });
-$("#rt-loss-stocks-panel").addEventListener("change", () => {
-  minuteLossView.selected = new Set($$("#rt-loss-stocks-panel input:checked").map((input) => input.value));
-  if (minuteLossView.payload) renderMinuteTradeLoss(minuteLossView.payload);
-});
-$("#rt-loss-stocks-panel").addEventListener("click", (event) => {
-  const act = event.target.dataset.act;
-  if (!act) return;
-  event.preventDefault();
-  minuteLossView.selected = new Set(act === "all" ? (minuteLossView.payload?.stock_series || []).map((stock) => stock.stock_code) : []);
-  if (minuteLossView.payload) renderMinuteTradeLoss(minuteLossView.payload);
-});
-["#rt-loss-raw", "#rt-loss-weighted"].forEach((selector) => $(selector).addEventListener("change", () => {
-  if (minuteLossView.payload) renderMinuteTradeLoss(minuteLossView.payload);
-}));
-document.addEventListener("click", (event) => {
-  if (!event.composedPath().includes($("#rt-loss-stocks-ms"))) $("#rt-loss-stocks-ms").classList.remove("open");
-});
+const snapshotLossView = createMinuteLossView("snap", "暂无当天米筐分钟行情", loadSnapshotTradeLoss);
 
 function pendingAccountMatches(params) {
   return state.account && params.source === state.source &&
@@ -3027,35 +3054,85 @@ async function loadPendingTradeSnapshot(params) {
   }
 }
 
-let lossPlanAccount = null;
-$("#rt-loss-plan").addEventListener("change", () => loadMinuteTradeLoss(accountParams()));
-async function loadMinuteTradeLoss(params) {
-  const account = JSON.stringify(params);
-  if (lossPlanAccount !== account) {
-    lossPlanAccount = account;
-    $("#rt-loss-plan").innerHTML = '<option value="">最新规划</option>';
-  }
-  const requestId = $("#rt-loss-plan").value;
+async function loadMinuteTradeLoss(view, path, params) {
+  const scope = JSON.stringify(params);
+  const planSelect = view.el("loss-plan");
+  const planTime = view.el("loss-plan-time");
+  if (view.scope !== scope) resetMinuteLossView(view, scope, "加载中…");
+  const requestId = planSelect.value;
+  const revision = ++view.revision;
+  const isCurrent = () => revision === view.revision && pendingAccountMatches(params);
   try {
-    const payload = await api("/api/realtime/trade-loss", { ...params, request_id: requestId });
-    if (pendingAccountMatches(params) && $("#rt-loss-plan").value === requestId) {
-      $("#rt-loss-plan").innerHTML = '<option value="">最新规划（自动跟随）</option>' +
-        (payload.target_plans || []).map((plan) => `<option value="${escapeHtml(plan.request_id)}">${escapeHtml(plan.planning_time)} · ${escapeHtml(plan.target_version)}</option>`).join("");
-      $("#rt-loss-plan").value = requestId;
-      $("#rt-loss-plan-time").textContent = payload.planning_time ? `规划落库时间：${payload.planning_time} · 持仓基准：09:24 before_auction` : "";
-      renderMinuteTradeLoss(payload);
-    }
+    const payload = await api(path, { ...params, request_id: requestId });
+    if (!isCurrent()) return;
+    planSelect.innerHTML = '<option value="">最新规划（自动跟随）</option>' +
+      (payload.target_plans || []).map((plan) => `<option value="${escapeHtml(plan.request_id)}">${escapeHtml(plan.planning_time)} · ${escapeHtml(plan.target_version)}</option>`).join("");
+    planSelect.value = requestId;
+    planSelect.disabled = !(payload.target_plans || []).length;
+    planTime.textContent = payload.planning_time ? `规划落库时间：${payload.planning_time} · 持仓基准：09:24 before_auction` : "";
+    renderMinuteTradeLoss(view, payload);
   } catch (e) {
-    if (!pendingAccountMatches(params)) return;
-    renderMinuteTradeLoss(null, "交易损失曲线获取失败");
+    if (!isCurrent()) return;
+    renderMinuteTradeLoss(view, null, "交易损失曲线获取失败");
     toast(e.message);
   }
 }
 
+function resetMinuteLossView(view, scope, message) {
+  view.revision++;
+  view.scope = scope;
+  const planSelect = view.el("loss-plan");
+  planSelect.innerHTML = '<option value="">最新规划</option>';
+  planSelect.disabled = true;
+  view.el("loss-plan-time").textContent = "";
+  renderMinuteTradeLoss(view, null, message);
+}
+
+let snapshotLossDatesRevision = 0;
+let snapshotLossAccount = null;
+async function loadSnapshotLossDates() {
+  const dateSelect = $("#snap-loss-date");
+  const params = state.account ? accountParams() : null;
+  const scope = JSON.stringify(params);
+  const revision = ++snapshotLossDatesRevision;
+  if (snapshotLossAccount !== scope) {
+    snapshotLossAccount = scope;
+    dateSelect.replaceChildren();
+    dateSelect.disabled = true;
+    resetMinuteLossView(snapshotLossView, null, params ? "加载中…" : "暂无账户");
+  }
+  if (!params) return;
+  try {
+    const { dates } = await api("/api/dates", { ...params, table: "live_target_plan" });
+    if (revision !== snapshotLossDatesRevision || !pendingAccountMatches(params)) return;
+    const preferredDate = dateSelect.value || $("#snap-date").value;
+    dateSelect.replaceChildren(...dates.map((date) => new Option(date, date)));
+    if (dates.includes(preferredDate)) dateSelect.value = preferredDate;
+    dateSelect.disabled = !dates.length;
+    if (dates.length) await loadSnapshotTradeLoss();
+    else resetMinuteLossView(snapshotLossView, null, "暂无已提交的规划");
+  } catch (e) {
+    if (revision !== snapshotLossDatesRevision || !pendingAccountMatches(params)) return;
+    resetMinuteLossView(snapshotLossView, null, "规划日期获取失败");
+    toast(e.message);
+  }
+}
+
+function loadSnapshotTradeLoss() {
+  const tradeDate = $("#snap-loss-date").value;
+  if (!tradeDate || !state.account) return;
+  return loadMinuteTradeLoss(snapshotLossView, "/api/snapshot/trade-loss", {
+    ...accountParams(), trade_date: tradeDate,
+  });
+}
+
+$("#snap-loss-date").addEventListener("change", loadSnapshotTradeLoss);
+$("#snap-loss-refresh").addEventListener("click", loadSnapshotLossDates);
+
 async function loadPendingTradeProjection() {
   if (!state.account) return;
   const params = accountParams();
-  await Promise.all([loadPendingTradeSnapshot(params), loadMinuteTradeLoss(params)]);
+  await Promise.all([loadPendingTradeSnapshot(params), loadMinuteTradeLoss(realtimeLossView, "/api/realtime/trade-loss", params)]);
 }
 
 async function sellStock(code, name, qty) {

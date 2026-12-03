@@ -118,6 +118,7 @@ button:disabled:hover { filter: none; }
 }
 .subtab.active { color: var(--text); border-bottom-color: var(--accent); }
 .subbar-controls { display: flex; flex-wrap: wrap; gap: 14px; align-items: flex-end; }
+#snap-controls[hidden], #snap-loss-date-controls[hidden] { display: none; }
 .hint { color: var(--muted); font-size: 11px; align-self: center; }
 
 /* ---- Checkbox dropdown picker (指标 multi-select) ---- */
@@ -354,9 +355,9 @@ a.klink:hover { text-decoration: underline; }
 .stock-menu button { display: block; width: 100%; text-align: left; background: transparent; }
 .stock-menu button:hover, .stock-menu button:focus { background: rgba(76, 141, 255, 0.18); }
 .trade-loss-controls { margin-top: 8px; }
-#rt-loss-stocks-panel { width: 380px; max-width: calc(100vw - 50px); }
-#rt-loss-stocks-panel .ms-opt { align-items: flex-start; }
-#rt-loss-stocks-panel small { display: block; color: var(--muted); }
+.loss-stocks-panel { width: 380px; max-width: calc(100vw - 50px); }
+.loss-stocks-panel .ms-opt { align-items: flex-start; }
+.loss-stocks-panel small { display: block; color: var(--muted); }
 
 /* Stock-name link → 信号R线 (orange, matching the score line); code link stays blue. */
 a.rlink { color: #ffa726; cursor: pointer; text-decoration: none; }

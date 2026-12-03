@@ -70,8 +70,9 @@
             <button class="subtab" data-sub="orders">委托</button>
             <button class="subtab" data-sub="trades">成交</button>
             <button class="subtab" data-sub="signals">信号</button>
+            <button class="subtab" data-sub="trade-loss">计划交易损失</button>
           </div>
-          <div class="subbar-controls">
+          <div id="snap-controls" class="subbar-controls">
             <label>日期 <select id="snap-date"></select></label>
             <label>阶段
               <select id="snap-phase">
@@ -85,6 +86,10 @@
             <button id="snap-refresh">刷新</button>
             <label class="inline"><input type="checkbox" id="snap-auto" /> 自动刷新(15s)</label>
           </div>
+          <div id="snap-loss-date-controls" class="subbar-controls" hidden>
+            <label>日期 <select id="snap-loss-date" disabled></select></label>
+            <button id="snap-loss-refresh">刷新</button>
+          </div>
         </div>
         <div id="snap-positions" class="sub-panel active holdings-panel">
           <div id="snap-position-table" class="table-wrap holding-position-table"></div>
@@ -95,6 +100,9 @@
         <div id="snap-orders" class="sub-panel table-wrap"></div>
         <div id="snap-trades" class="sub-panel table-wrap"></div>
         <div id="snap-signals" class="sub-panel table-wrap"></div>
+        <div id="snap-trade-loss" class="sub-panel">
+          <div id="snap-loss-view"></div>
+        </div>
       </section>
 
       <!-- ============ Return report tab ============ -->
@@ -320,23 +328,7 @@
         <div id="rt-pending" class="rt-sub-panel">
           <div id="rt-pending-projection"></div>
           <div class="pending-section-title">盘前计划交易损失（bp）</div>
-          <label>规划目标 <select id="rt-loss-plan"><option value="">最新规划</option></select></label>
-          <span id="rt-loss-plan-time" class="trade-summary-meta"></span>
-          <div class="pending-loss-note">交易数量＝所选规划目标－09:24 before_auction 持仓；盘前持有但不在所选目标中的股票按清仓计算，成交后仍纳入估算。<br />损失 bp＝[买入数量×（分钟收盘价－开盘价）＋卖出数量×（开盘价－分钟收盘价）] / 买卖开盘总金额×10000。正值表示损失，负值表示价格改善。</div>
-          <div id="rt-trade-loss-meta" class="trade-summary-meta"></div>
-          <div class="subbar trade-loss-controls">
-            <div class="subbar-controls">
-              <label class="inline"><input type="checkbox" id="rt-loss-raw" /> 逐股价格变动 bp（右轴）</label>
-              <label class="inline"><input type="checkbox" id="rt-loss-weighted" /> 逐股加权损失贡献 bp</label>
-              <div class="multi-select" id="rt-loss-stocks-ms">
-                <button type="button" id="rt-loss-stocks-toggle">选择股票</button>
-                <div class="ms-panel" id="rt-loss-stocks-panel"></div>
-              </div>
-              <span class="hint">权重＝单股开盘交易金额 / 全部计划买卖开盘总额，选择展示股票不会改变权重。</span>
-            </div>
-          </div>
-          <div class="pending-loss-note">价格变动 bp＝（分钟收盘价 / 开盘价－1）×10000；加权贡献＝价格变动 bp×权重，卖出取反。全部股票的加权贡献之和等于总损失 bp。</div>
-          <div id="rt-trade-loss-chart" class="chart"></div>
+          <div id="rt-loss-view"></div>
           <div id="rt-pending-stocks" hidden>
             <div class="pending-section-title">待交易股票</div>
             <div id="rt-pending-table" class="table-wrap trade-slippage-table"></div>
@@ -585,6 +577,25 @@
   <script src="/stock_hover.js"></script>
   <script src="/stock_menu.js"></script>
   <script src="/scheduler.js"></script>
+  <template id="minute-loss-template">
+    <label>规划目标 <select data-loss-id="loss-plan"><option value="">最新规划</option></select></label>
+    <span data-loss-id="loss-plan-time" class="trade-summary-meta"></span>
+    <div class="pending-loss-note">交易数量＝所选规划目标－09:24 before_auction 持仓；盘前持有但不在所选目标中的股票按清仓计算，成交后仍纳入估算。<br />损失 bp＝[买入数量×（分钟收盘价－开盘价）＋卖出数量×（开盘价－分钟收盘价）] / 买卖开盘总金额×10000。正值表示损失，负值表示价格改善。</div>
+    <div data-loss-id="trade-loss-meta" class="trade-summary-meta"></div>
+    <div class="subbar trade-loss-controls">
+      <div class="subbar-controls">
+        <label class="inline"><input type="checkbox" data-loss-id="loss-raw" /> 逐股价格变动 bp（右轴）</label>
+        <label class="inline"><input type="checkbox" data-loss-id="loss-weighted" /> 逐股加权损失贡献 bp</label>
+        <div class="multi-select" data-loss-id="loss-stocks-ms">
+          <button type="button" data-loss-id="loss-stocks-toggle">选择股票</button>
+          <div class="ms-panel loss-stocks-panel" data-loss-id="loss-stocks-panel"></div>
+        </div>
+        <span class="hint">权重＝单股开盘交易金额 / 全部计划买卖开盘总额，选择展示股票不会改变权重。</span>
+      </div>
+    </div>
+    <div class="pending-loss-note">价格变动 bp＝（分钟收盘价 / 开盘价－1）×10000；加权贡献＝价格变动 bp×权重，卖出取反。全部股票的加权贡献之和等于总损失 bp。</div>
+    <div data-loss-id="trade-loss-chart" class="chart"></div>
+  </template>
   <script src="/app.js"></script>
 </body>
 </html>
