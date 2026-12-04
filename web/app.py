@@ -445,6 +445,8 @@ def get_order_execution(
     end: str | None = Query(None),
     tick_limit: int = Query(order_execution_report.DEFAULT_TICK_LIMIT),
     data: DataAccess = Depends(get_data),
+    client_order_id: str | None = None,
+    venue_order_id: str | None = None,
 ) -> dict[str, Any]:
     """Broker/local order lifecycle over RiceQuant minute and tick prices."""
     try:
@@ -458,6 +460,8 @@ def get_order_execution(
             start=start,
             end=end,
             tick_limit=tick_limit,
+            client_order_id=client_order_id,
+            venue_order_id=venue_order_id,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -520,6 +524,7 @@ def get_returns(
         rows = query_returns(
             mysql,
             data.clickhouse,
+            source=source,
             account_id=account,
             trader_id=trader,
             start_date=start,

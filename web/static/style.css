@@ -413,6 +413,8 @@ a.rlink:hover { text-decoration: underline; }
 .auction-charts .chart { width: 100%; height: 380px; margin: 0; }
 .auction-chart-legend { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 8px; }
 #auction-table tr.auction-selected > td { background: #20355c; box-shadow: inset 0 1px var(--accent), inset 0 -1px var(--accent); }
+#oe-focus { align-items: center; margin-top: 8px; overflow-wrap: anywhere; }
+#oe-focus[hidden] { display: none; }
 .orderexec-note { margin: -4px 20px 12px; color: var(--muted); font-size: 12px; }
 .section-heading { margin: 14px 20px 6px; color: var(--text); font-size: 14px; }
 .orderexec-tables {

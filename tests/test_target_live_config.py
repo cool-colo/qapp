@@ -800,6 +800,87 @@ class TargetLiveConfigTest(unittest.TestCase):
             {code: date(2026, 7, 7) for code in ("000001.SZ", "000002.SZ", "000003.SZ")},
         )
 
+    def test_position_span_prefers_pre_auction_and_uses_pre_trading_when_missing(self) -> None:
+        connection = sqlite3.connect(":memory:")
+        self.addCleanup(connection.close)
+        connection.executescript(
+            """
+            CREATE TABLE live_position_snapshot (
+                id INTEGER PRIMARY KEY, account_id TEXT, trader_id TEXT, stock_code TEXT,
+                trade_date TEXT, snapshot_type TEXT, volume INTEGER, source TEXT, status TEXT
+            );
+            CREATE TABLE live_asset_snapshot (
+                account_id TEXT, trader_id TEXT, trade_date TEXT, snapshot_type TEXT,
+                market_value DECIMAL, source TEXT, status TEXT
+            );
+            """,
+        )
+        old_stock, reopened_stock, new_stock = "300518.SZ", "300756.SZ", "000001.SZ"
+
+        def record(*rows):
+            connection.executemany(
+                "INSERT INTO live_position_snapshot VALUES (NULL, 'ACC', 'TRADER', ?, ?, ?, ?, 'live', 'ok')",
+                rows,
+            )
+
+        record(
+            (reopened_stock, "2026-11-09", AFTER_TRADING, 3200),
+            (old_stock, "2026-11-24", AFTER_TRADING, 1900),
+            (old_stock, "2026-12-04", BEFORE_AUCTION, 300),
+            (old_stock, "2026-12-04", BEFORE_TRADING, 300),
+            (reopened_stock, "2026-12-04", BEFORE_TRADING, 2200),
+        )
+        writer = LiveSnapshotWriter.for_testing(connection=connection)
+        start = date(2026, 11, 1)
+        entry = date(2026, 12, 4)
+        next_day = date(2026, 12, 7)
+
+        def query(sql, params):
+            values = tuple(value.isoformat() if isinstance(value, date) else value for value in params)
+            return connection.execute(sql.replace("%s", "?"), values).fetchall()
+
+        with patch.object(writer, "_query", side_effect=query):
+            self.assertEqual(
+                writer.load_position_span_start_dates("ACC", "TRADER", entry, start, [old_stock, reopened_stock]),
+                {old_stock: date(2026, 11, 24), reopened_stock: entry},
+            )
+            record(
+                (old_stock, "2026-12-04", AFTER_TRADING, 300),
+                (reopened_stock, "2026-12-04", AFTER_TRADING, 2200),
+            )
+            self.assertEqual(
+                writer.load_position_span_start_dates("ACC", "TRADER", next_day, start, [old_stock, reopened_stock]),
+                {old_stock: date(2026, 11, 24), reopened_stock: entry},
+            )
+            connection.execute(
+                "INSERT INTO live_asset_snapshot VALUES ('ACC', 'TRADER', ?, ?, 0, 'live', 'ok')",
+                (next_day.isoformat(), BEFORE_AUCTION),
+            )
+            self.assertEqual(
+                writer.load_position_span_start_dates("ACC", "TRADER", next_day, start, [new_stock]),
+                {new_stock: next_day},
+            )
+
+            reentry = date(2026, 12, 8)
+            record(
+                (old_stock, reentry.isoformat(), BEFORE_TRADING, 300),
+                (reopened_stock, reentry.isoformat(), BEFORE_TRADING, 0),
+            )
+            self.assertEqual(
+                writer.load_position_span_start_dates("ACC", "TRADER", reentry, start, [old_stock, reopened_stock]),
+                {old_stock: date(2026, 11, 24), reopened_stock: reentry},
+            )
+            record(
+                (old_stock, reentry.isoformat(), AFTER_TRADING, 300),
+                (reopened_stock, reentry.isoformat(), AFTER_TRADING, 2200),
+            )
+            self.assertEqual(
+                writer.load_position_span_start_dates(
+                    "ACC", "TRADER", date(2026, 12, 9), start, [old_stock, reopened_stock],
+                ),
+                {old_stock: date(2026, 11, 24), reopened_stock: reentry},
+            )
+
     def test_writer_load_before_auction_stock_codes(self) -> None:
         writer = LiveSnapshotWriter.for_testing(connection=MagicMock())
         writer._query = MagicMock(

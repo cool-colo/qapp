@@ -54,7 +54,7 @@ limit_stop_mode: freeze_symbol
 auto_replan_enabled: true        # shared switch for price-limit and scheduled replanning
 # Required task runtime configuration.
 task_orchestration_config: configs/task_orchestration.yaml
-scheduled_replan_times: ["13:50:00"]  # Daily replan in strategy timezone; continuous sessions only.
+scheduled_replan_times: []  # Daily replan in strategy timezone; continuous sessions only.
 # Scheduled replanning updates today's accepted targets; execution_windows still gate orders.
 leave_non_targets: false         # false => exit holdings absent from latest targets
 stop_time: "14:56"

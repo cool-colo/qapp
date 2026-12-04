@@ -12,6 +12,7 @@ import pandas as pd
 from nautilus_trader.common.enums import LogColor
 from nautilus_trader.model.data import Bar
 from nautilus_trader.model.data import BarType
+from nautilus_trader.model.events import PositionClosed
 from nautilus_trader.model.identifiers import InstrumentId
 from nautilus_trader.model.enums import MarketStatusAction
 
@@ -216,8 +217,9 @@ class TargetModelPredictionsStrategy(OrchestratedStrategyMixin, TargetQuantitySt
 
         Signature: ``loader(trading_date, cutoff_trade_date, stock_codes) ->
         {stock_code: span_start_date}``. Live wiring queries ``live_position_snapshot``
-        for the most-recent flat->held transition (``after_trading`` held with no
-        concurrent ``before_trading`` held) within ``[cutoff_trade_date, trading_date]``.
+        for the most recent flat-to-held transition within
+        ``[cutoff_trade_date, trading_date]``, preferring pre-auction holdings
+        over pre-trading holdings on each date.
         Backtests leave this unset and fall back to each position's entry date. The span
         bounds the highest-close computation that seeds the trailing high-water mark.
         """
@@ -456,6 +458,11 @@ class TargetModelPredictionsStrategy(OrchestratedStrategyMixin, TargetQuantitySt
                 "score": signal_state.get("score", 0.0),
             }
 
+    def on_position_closed(self, event: PositionClosed) -> None:
+        super().on_position_closed(event)
+        if self._current_quantity(event.instrument_id) <= 0:
+            self._active_positions.pop(str(event.instrument_id), None)
+
     def _latest_signal_state(self, stock_code: str, trading_date: date) -> dict[str, Any]:
         latest_date = None
         latest_signal = None
@@ -518,7 +525,9 @@ class TargetModelPredictionsStrategy(OrchestratedStrategyMixin, TargetQuantitySt
         # (over [span_start, T-2]) and the T-1 comparison close are both adjusted, so
         # the activation gate must compare against an adjusted entry cost too.
         trailing_price = self._prev_trading_close(stock_code, trading_date)
-        if planning_context is not None:
+        if span_start_date == trading_date:
+            trailing_price = None
+        elif planning_context is not None:
             # Change only the comparison price. The historical close high-water
             # mark is never ratcheted by intraday observations.
             factor = self._current_adjustment_factor(stock_code, trading_date)

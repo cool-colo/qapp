@@ -10,6 +10,7 @@ from typing import Mapping
 from typing import Sequence
 
 from backtests.result_writers.live_records import AFTER_TRADING
+from backtests.result_writers.live_records import BEFORE_AUCTION
 from backtests.result_writers.live_records import BEFORE_TRADING
 from backtests.result_writers.live_records import CONTINUOUS_TRADING
 from backtests.result_writers.live_records import LiveAssetSnapshotRecord
@@ -22,6 +23,7 @@ from backtests.result_writers.live_records import LiveStockTickSnapshotRecord
 from backtests.result_writers.live_records import LiveTargetRecord
 from backtests.result_writers.live_records import LiveTradeRecord
 from backtests.result_writers.live_records import LiveWholeMarketSnapshotSummary
+from backtests.result_writers.live_records import SOURCE_LIVE
 from backtests.result_writers.live_records import WHOLE_MARKET
 
 
@@ -1616,39 +1618,58 @@ class LiveSnapshotWriter:
         cutoff_trade_date: date,
         stock_codes: Sequence[str],
     ) -> dict[str, date]:
-        """
-        Resolve, per stock, the start of the **current holding span**: the most recent
-        ``trade_date`` in ``[cutoff_trade_date, trade_date]`` on which the position went
-        flat -> held — i.e. an ``after_trading`` snapshot with ``volume > 0`` exists and
-        there is **no** ``before_trading`` snapshot with ``volume > 0`` that same day.
-        Returns ``{stock_code: span_start_date}``; stocks with no qualifying entry day
-        are absent.
+        """Find flat-to-held dates for stocks that the caller currently holds.
 
-        Used to bound the highest-close computation that seeds the trailing-take-profit
-        high-water mark for currently-held positions.
+        Use the pre-auction snapshot when available on a date, followed by the
+        pre-trading snapshot. Compare it with closing holdings on historical days
+        and the caller's live holdings on the requested date.
         """
         codes = [str(code) for code in stock_codes if code]
         if not codes:
             return {}
         placeholders = ", ".join(["%s"] * len(codes))
-        # For each stock, take the latest after_trading (held) date that has no
-        # concurrent before_trading held row => the flat->held entry day. The absent
-        # before_trading row is detected via the anti-join (b.id IS NULL).
+        # A flat account has no position rows. Its zero broker market value confirms
+        # a valid empty opening snapshot.
+        opening_snapshots = """
+            SELECT trade_date, snapshot_type FROM live_position_snapshot
+            WHERE account_id=%s AND trader_id=%s AND snapshot_type IN (%s, %s)
+              AND source=%s AND status='ok'
+            UNION
+            SELECT trade_date, snapshot_type FROM live_asset_snapshot
+            WHERE account_id=%s AND trader_id=%s AND snapshot_type IN (%s, %s)
+              AND source=%s AND status='ok' AND market_value=0
+        """
+        # before_auction sorts first when both snapshots exist on the same date.
+        opening_days = (
+            f"WITH opening_snapshots AS ({opening_snapshots}), opening_days AS ("
+            "SELECT trade_date, MIN(snapshot_type) AS snapshot_type "
+            "FROM opening_snapshots GROUP BY trade_date"
+            ") "
+        )
+        opening_params = (account_id, trader_id, BEFORE_AUCTION, BEFORE_TRADING, SOURCE_LIVE)
         sql = (
+            f"{opening_days}"
             "SELECT a.`stock_code`, MAX(a.`trade_date`) AS span_start_date "
             "FROM `live_position_snapshot` a "
+            "LEFT JOIN opening_days d ON d.trade_date=a.trade_date "
             "LEFT JOIN `live_position_snapshot` b "
             "  ON b.`account_id`=a.`account_id` AND b.`trader_id`=a.`trader_id` "
             " AND b.`trade_date`=a.`trade_date` AND b.`stock_code`=a.`stock_code` "
-            f" AND b.`snapshot_type`=%s AND b.`volume` IS NOT NULL AND b.`volume` > 0 "
+            " AND b.`snapshot_type`=COALESCE(d.snapshot_type, %s) "
+            " AND b.`volume` > 0 "
             "WHERE a.`account_id`=%s AND a.`trader_id`=%s "
-            f"AND a.`snapshot_type`=%s AND a.`volume` IS NOT NULL AND a.`volume` > 0 "
-            "AND a.`trade_date` >= %s AND a.`trade_date` <= %s "
+            "AND a.`snapshot_type`=%s AND a.`volume` > 0 "
+            "AND a.`trade_date` >= %s AND a.`trade_date` < %s "
             f"AND a.`stock_code` IN ({placeholders}) "
             "AND b.`id` IS NULL "
+            "AND (d.trade_date IS NOT NULL OR NOT EXISTS "
+            " (SELECT 1 FROM opening_days first_auction "
+            "  WHERE first_auction.snapshot_type=%s AND first_auction.trade_date <= a.trade_date)) "
             "GROUP BY a.`stock_code`"
         )
         params: tuple[Any, ...] = (
+            *opening_params,
+            *opening_params,
             BEFORE_TRADING,
             account_id,
             trader_id,
@@ -1656,6 +1677,7 @@ class LiveSnapshotWriter:
             cutoff_trade_date,
             trade_date,
             *codes,
+            BEFORE_AUCTION,
         )
         rows = self._query(sql, params)
         result: dict[str, date] = {}
@@ -1669,6 +1691,19 @@ class LiveSnapshotWriter:
             elif not isinstance(span_start, date):
                 span_start = datetime.strptime(str(span_start), "%Y-%m-%d").date()
             result[stock_code] = span_start
+
+        today_opening = self._query(
+            f"{opening_days}"
+            "SELECT p.stock_code FROM opening_days d "
+            "LEFT JOIN live_position_snapshot p ON p.trade_date=d.trade_date "
+            " AND p.account_id=%s AND p.trader_id=%s AND p.snapshot_type=d.snapshot_type "
+            " AND p.source=%s AND p.status='ok' AND p.volume > 0 "
+            "WHERE d.trade_date=%s",
+            (*opening_params, *opening_params, account_id, trader_id, SOURCE_LIVE, trade_date),
+        )
+        if today_opening:
+            opening_codes = {row[0] for row in today_opening}
+            result.update((code, trade_date) for code in codes if code not in opening_codes)
         return result
 
     def latest_asset_snapshot_value(

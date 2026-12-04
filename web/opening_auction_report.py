@@ -20,6 +20,8 @@ OPEN = time(9, 25)
 CONTINUOUS_START = time(9, 30)
 NS_PER_SECOND = 1_000_000_000
 TICK_QUERY_BATCH_SIZE = 100
+DAILY_METRIC_BATCH_SIZE = 100
+TURNOVER_SESSIONS = 5
 SCOPE = """account_id = %(account)s AND trader_id = %(trader)s
            AND trade_date BETWEEN %(start)s AND %(end)s"""
 
@@ -176,6 +178,67 @@ def _opening_market(day: date, ticks: list[Row]) -> tuple[float | None, int | No
     return next(iter(pairs)) if len(pairs) == 1 else (None, None)
 
 
+def _prior_daily_metrics(
+    clickhouse: ClickHouseClient, keys: set[MarketKey],
+) -> dict[MarketKey, Row]:
+    """Use prior full sessions so the auction-day close cannot enter the tooltip."""
+    if not keys:
+        return {}
+
+    days = sorted({day for day, _ in keys})
+    calendar = clickhouse.query(f"""
+        SELECT DISTINCT toString(cal_date) AS trade_day
+        FROM dwd_trade_calendar
+        WHERE exchange = 'SSE' AND is_open = 1
+          AND cal_date >= toDate('{days[0]}') AND cal_date < toDate('{days[-1]}')
+        UNION ALL
+        SELECT trade_day FROM (
+            SELECT DISTINCT toString(cal_date) AS trade_day
+            FROM dwd_trade_calendar
+            WHERE exchange = 'SSE' AND is_open = 1 AND cal_date < toDate('{days[0]}')
+            ORDER BY trade_day DESC
+            LIMIT {TURNOVER_SESSIONS}
+        )
+    """)
+    sessions = sorted(date.fromisoformat(row["trade_day"]) for row in calendar)
+    windows: dict[date, list[date]] = {}
+    for day in days:
+        stop = bisect_left(sessions, day)
+        windows[day] = sessions[max(0, stop - TURNOVER_SESSIONS):stop]
+
+    ordered_keys = sorted(keys)
+    result: dict[MarketKey, Row] = {}
+    for start in range(0, len(ordered_keys), DAILY_METRIC_BATCH_SIZE):
+        batch = ordered_keys[start:start + DAILY_METRIC_BATCH_SIZE]
+        pairs = sorted({(session, code) for day, code in batch for session in windows[day]})
+        if not pairs:
+            continue
+        values = ", ".join(f"(toDate('{day}'), {quote_literal(code)})" for day, code in pairs)
+        rows = clickhouse.query(f"""
+            SELECT toString(trade_date) AS trade_day, source_code,
+                   circ_mv * 10000.0 AS circulating_market_cap,
+                   total_mv * 10000.0 AS total_market_cap,
+                   turn_over / 100.0 AS turnover_rate
+            FROM dws_stock_factor_wide
+            WHERE trade_date BETWEEN toDate('{pairs[0][0]}') AND toDate('{pairs[-1][0]}')
+              AND (trade_date, source_code) IN ({values})
+        """)
+        daily = {(date.fromisoformat(row["trade_day"]), row["source_code"]): row for row in rows}
+        for day, code in batch:
+            window = [daily.get((session, code), {}) for session in windows[day]]
+            previous = window[-1] if window else {}
+            rates = [_number(row.get("turnover_rate")) for row in window]
+            valid_rates = [rate for rate in rates if rate is not None]
+            result[day, code] = {
+                "circulating_market_cap": _positive(previous.get("circulating_market_cap")),
+                "total_market_cap": _positive(previous.get("total_market_cap")),
+                "average_turnover_rate_5d": (
+                    sum(valid_rates) / TURNOVER_SESSIONS if len(valid_rates) == TURNOVER_SESSIONS else None
+                ),
+            }
+    return result
+
+
 def _ods_opening_market(clickhouse: ClickHouseClient, day: date, codes: set[str]) -> dict[str, Row]:
     if not codes:
         return {}
@@ -306,8 +369,13 @@ def _build_rows(orders: list[Row], decisions: list[Row], events: list[Row], trad
         order_qty = int(order["quantity"]) if order.get("quantity") is not None else None
         status, tone = _auction_status(auction_fill_qty, order_qty)
         side = str(order.get("side", "")).lower()
+        initialized_at = initialized.get("local_received_time") or order.get("initialized_at")
+        order_time = order.get("order_time")
         rows.append(dict(
             trade_date=day.isoformat(), client_order_id=client_order_id,
+            venue_order_id=order.get("venue_order_id"),
+            initialized_at=initialized_at.isoformat() if initialized_at else None,
+            order_time=order_time.isoformat() if order_time else None,
             decision_ns=decision_ns, decision_time=_clock(decision_ns) if decision_ns else None,
             identity_source=source, stock_code=order.get("stock_code"),
             side={"buy": "买", "sell": "卖"}.get(side), status=status, tone=tone,
@@ -348,6 +416,7 @@ def query_opening_auction_orders(
     ods = _ods_opening_market(clickhouse, today, {
         code for (day, code), (price, _) in openings.items() if day == today and price is None
     })
+    daily_metrics = _prior_daily_metrics(clickhouse, set(cutoffs))
     for row in rows:
         day = date.fromisoformat(row["trade_date"])
         code = row["stock_code"]
@@ -376,6 +445,7 @@ def query_opening_auction_orders(
             limit_virtual_bps=_bps(row["limit_price"], row["virtual_price"], absolute=True),
             limit_open_bps=_bps(row["limit_price"], opening_price, absolute=True),
             fill_open_rate=_ratio(row["auction_fill_qty"], opening_qty),
+            **daily_metrics.get((day, code), {}),
             **rq,
         )
     return rows

@@ -213,6 +213,11 @@ async function loadAccounts() {
 
 function onAccountChanged() {
   invalidateSchedulerAccount();
+  if (orderExecutionFocus && (!state.account || orderExecutionFocus.scope !== JSON.stringify(accountParams()))) {
+    orderExecutionDraw += 1;
+    setOrderExecutionFocus(null);
+    clearOrderExecutionResults();
+  }
   if ($("#tab-snapshot.active #snap-trade-loss.active")) loadSnapshotLossDates();
   if (!state.account) {
     openingAuctionPending?.controller.abort();
@@ -273,11 +278,11 @@ function saveActiveNav(btn) {
   } catch (e) { /* storage may be unavailable; persistence is best-effort */ }
 }
 
-function activateNavItem(btn, { load = true } = {}) {
+function activateNavItem(btn, { load = true, preserveJump = false } = {}) {
   // A sidebar click ends any jump: drop the remembered origin so the chart
   // tabs' 返回 button doesn't point somewhere stale. (goBackFromChart clears it
   // before replaying the origin click, so this is a no-op in that path.)
-  jumpOrigin = null;
+  if (!preserveJump) jumpOrigin = null;
   updateBackButtons();
   // Fold every group, then open only the one this item belongs to (if any).
   const group = btn.closest(".nav-group");
@@ -388,6 +393,7 @@ function updateBackButtons() {
   $("#kline-back").hidden = !jumpOrigin;
   $("#rline-back").hidden = !jumpOrigin;
   $("#minute-back").hidden = !jumpOrigin;
+  $("#oe-back").hidden = !jumpOrigin;
 }
 function goBackFromChart() {
   const origin = jumpOrigin;
@@ -403,6 +409,7 @@ function goBackFromChart() {
 $("#kline-back").addEventListener("click", goBackFromChart);
 $("#rline-back").addEventListener("click", goBackFromChart);
 $("#minute-back").addEventListener("click", goBackFromChart);
+$("#oe-back").addEventListener("click", goBackFromChart);
 
 // Sidebar collapse / expand.
 $("#sidebar-toggle").addEventListener("click", () => {
@@ -932,6 +939,7 @@ $("#snap-auto").addEventListener("change", (e) => {
 // Concise Chinese headers for the return report.
 const REPORT_HEADERS = {
   trade_date: "日期",
+  after_total_asset: "盘后总资产",
   before_market_value: "盘前市值",
   after_market_value: "盘后市值",
   return_amount: "当日盈亏",
@@ -1102,6 +1110,7 @@ let openingAuctionPending = null;
 let openingAuctionShown = null;
 let openingAuctionVisibleRows = [];
 let openingAuctionSelected = null;
+let openingAuctionClickTimer = null;
 
 function auctionOrderKey(row) {
   return JSON.stringify([row.trade_date, row.client_order_id]);
@@ -1119,6 +1128,10 @@ function auctionScatterPoint(row, denominator) {
   };
 }
 
+function auctionMarketCap(value) {
+  return Number.isFinite(value) ? `${(value / 1e8).toFixed(2)} 亿元` : "—";
+}
+
 function auctionScatterYAxis(points) {
   const maxAbs = points.reduce((max, point) => Math.max(max, Math.abs(point.value[1])), 0);
   const paddedMax = (maxAbs || 1) * 1.04;
@@ -1130,18 +1143,48 @@ function auctionScatterYAxis(points) {
   return { min: -max, max, interval };
 }
 
-function focusAuctionOrder({ data }) {
-  if (!data?.key) return;
+function selectAuctionOrder(key, scroll = false) {
   const table = $("#auction-table");
   const target = Array.from(table.querySelectorAll("tbody tr[data-row-key]"))
-    .find((row) => row.dataset.rowKey === data.key);
+    .find((row) => row.dataset.rowKey === key);
   if (!target) return;
   table.querySelector("tbody tr.auction-selected")?.classList.remove("auction-selected");
-  openingAuctionSelected = data.key;
+  openingAuctionSelected = key;
   target.classList.add("auction-selected");
-  target.tabIndex = -1;
-  target.focus({ preventScroll: true });
-  target.scrollIntoView({ block: "center", inline: "nearest", behavior: "smooth" });
+  if (scroll) {
+    target.tabIndex = -1;
+    target.focus({ preventScroll: true });
+    target.scrollIntoView({ block: "center", inline: "nearest", behavior: "smooth" });
+  }
+}
+
+function focusAuctionOrder({ data }) {
+  if (!data?.key) return;
+  // Keep the scatter point under the pointer until a possible double-click.
+  clearTimeout(openingAuctionClickTimer);
+  openingAuctionClickTimer = setTimeout(() => {
+    if ($("#tab-opening-auction").classList.contains("active")) selectAuctionOrder(data.key, true);
+  }, 500);
+}
+
+function openAuctionOrderExecution(row) {
+  if (!row?.stock_code || !row.client_order_id || !state.account
+      || openingAuctionShown?.scope !== JSON.stringify(accountParams())) return;
+  clearTimeout(openingAuctionClickTimer);
+  selectAuctionOrder(auctionOrderKey(row));
+  captureJumpOrigin();
+  activateNavItem($('.nav-item[data-tab="orderexec"]'), { load: false, preserveJump: true });
+  $("#oe-code").value = row.stock_code;
+  $("#oe-date").value = row.trade_date;
+  $("#oe-start").value = "09:24:20";
+  $("#oe-end").value = "09:25:05";
+  setOrderExecutionFocus(row);
+  clearOrderExecutionResults();
+  plotOrderExecution();
+}
+
+function openAuctionScatterOrder({ data }) {
+  openAuctionOrderExecution(data?.row);
 }
 
 function renderOpeningAuctionScatter() {
@@ -1189,6 +1232,8 @@ function renderOpeningAuctionScatter() {
             `委托占比 ${ratio.toFixed(2)}% · 我方竞价成交 ${fmt(row.auction_fill_qty)} 股`,
             `限价 ${fmt(row.limit_price)} · 开盘价 ${fmt(row.open_price)}`,
             `有向价差 ${bps > 0 ? "+" : ""}${bps.toFixed(2)} BP`,
+            `流通市值 / 总市值 ${auctionMarketCap(row.circulating_market_cap)} / ${auctionMarketCap(row.total_market_cap)}`,
+            `前 5 个交易日平均换手率 ${pct(row.average_turnover_rate_5d) || "—"}`,
           ].join("<br>");
         },
       },
@@ -1217,6 +1262,8 @@ function renderOpeningAuctionScatter() {
     }, { notMerge: true });
     chart.off("click", focusAuctionOrder);
     chart.on("click", focusAuctionOrder);
+    chart.off("dblclick", openAuctionScatterOrder);
+    chart.on("dblclick", openAuctionScatterOrder);
   }
 }
 
@@ -1301,7 +1348,7 @@ async function loadOpeningAuction({ background = false } = {}) {
         return `<td class="${textColumn ? "text" : ""}">${display}</td>`;
       },
     });
-    openingAuctionShown = { key, fingerprint };
+    openingAuctionShown = { key, fingerprint, scope: JSON.stringify(account) };
   } catch (error) {
     if (!currentRequest() || error.name === "AbortError") return;
     if (openingAuctionShown?.key === key) {
@@ -1317,6 +1364,11 @@ $("#auction-refresh").addEventListener("click", loadOpeningAuction);
 $("#auction-start").addEventListener("change", loadOpeningAuction);
 $("#auction-end").addEventListener("change", loadOpeningAuction);
 $("#auction-x-axis").addEventListener("change", renderOpeningAuctionScatter);
+$("#auction-table").addEventListener("dblclick", (event) => {
+  const target = event.target.closest("tbody tr[data-row-key]");
+  if (!target) return;
+  openAuctionOrderExecution(openingAuctionVisibleRows.find((row) => auctionOrderKey(row) === target.dataset.rowKey));
+});
 setInterval(() => {
   if (document.hidden || !$("#tab-opening-auction").classList.contains("active")
       || !$("#auction-auto-refresh").checked) return;
@@ -2067,6 +2119,19 @@ const OE_LAYERS = [
 ];
 let orderExecutionData = null;
 let orderExecutionDraw = 0;
+let orderExecutionFocus = null;
+let removeOrderExecutionCursor = null;
+const OE_AXIS_CLOCK = new Intl.DateTimeFormat("zh-CN", {
+  timeZone: "Asia/Shanghai", hourCycle: "h23", hour: "2-digit", minute: "2-digit", second: "2-digit",
+});
+const OE_TICK_SERIES = "Tick 最新价";
+const OE_PRICE_SERIES = [
+  { name: OE_TICK_SERIES, key: "price", layer: "tick", color: "#f6c85f", radius: 4 },
+  { name: "卖一", key: "ask", layer: "bbo", color: "#ff8a80", radius: 8 },
+  { name: "买一", key: "bid", layer: "bbo", color: "#69f0ae", radius: 6 },
+];
+const OE_MIN_TIME_INTERVAL = 3000;
+const OE_TICK_SYMBOL_WINDOW = 60_000;
 const OE_ASSESSMENT = {
   rejected_before_execution: "执行前拒绝，不是价格原因",
   partially_or_fully_filled: "已有部分或全部成交",
@@ -2101,13 +2166,155 @@ function oeTime(value) {
   const millis = Date.parse(text);
   return Number.isFinite(millis) ? millis : null;
 }
-function oeOrderStart(row, local = false) {
+function orderExecutionPrice(value) {
+  const price = Number(value);
+  return Number.isFinite(price) && price > 0 ? price : null;
+}
+function orderExecutionPriceChange(price, previous) {
+  return price !== null && previous != null ? (price - previous) / previous : null;
+}
+function orderExecutionTickPrices(ticks) {
+  let previous = null;
+  return ticks.flatMap((row) => {
+    const time = oeTime(row.ts);
+    if (time === null) return [];
+    const price = orderExecutionPrice(row.last);
+    const ask = orderExecutionPrice(row.a1);
+    const bid = orderExecutionPrice(row.b1);
+    const tick = {
+      time, timestamp: row.ts, price, ask, bid,
+      gap: previous ? (time - previous.time) / 1000 : null,
+      changes: {
+        price: orderExecutionPriceChange(price, previous?.price),
+        ask: orderExecutionPriceChange(ask, previous?.ask),
+        bid: orderExecutionPriceChange(bid, previous?.bid),
+      },
+    };
+    previous = tick;
+    return [tick];
+  });
+}
+function orderExecutionTickIndex(ticks, time) {
+  let left = 0, right = ticks.length;
+  while (left < right) {
+    const mid = Math.floor((left + right) / 2);
+    if (ticks[mid].time <= time) left = mid + 1;
+    else right = mid;
+  }
+  return left;
+}
+function nearestOrderExecutionTick(ticks, time, start, end) {
+  const next = orderExecutionTickIndex(ticks, time);
+  const before = ticks[next - 1], after = ticks[next];
+  const visibleBefore = before && before.time >= start ? before : null;
+  const visibleAfter = after && after.time <= end ? after : null;
+  if (!visibleBefore || !visibleAfter) return visibleBefore || visibleAfter;
+  return time - visibleBefore.time <= visibleAfter.time - time ? visibleBefore : visibleAfter;
+}
+function bindOrderExecutionCursor(chart, ticks, layout, priceSeries, showTickSymbols) {
+  const zr = chart.getZr();
+  const cursor = new echarts.graphic.Group({ silent: true, ignore: true });
+  const line = new echarts.graphic.Line({ z: 100, style: { stroke: "#a0aec4", lineDash: [4, 3] } });
+  cursor.add(line);
+  const markers = priceSeries.map(({ name, key, color, radius, layer }) => {
+    const shape = new echarts.graphic.Circle({
+      z: 101, shape: { r: radius },
+      style: layer === "tick" ? { fill: color, stroke: "#131924" } : { fill: "none", stroke: color, lineWidth: 1.5 },
+    });
+    cursor.add(shape);
+    return { name, key, shape };
+  });
+  const detail = new echarts.graphic.Text({
+    z: 102,
+    style: {
+      fill: "#e3e9f4", backgroundColor: "#202b40", borderRadius: 4,
+      padding: [6, 9], font: "12px sans-serif", lineHeight: 18,
+    },
+  });
+  cursor.add(detail);
+  zr.add(cursor);
+
+  let selected = {};
+  const hide = () => cursor.hide();
+  function updateZoom() {
+    hide();
+    if (!priceSeries.length) return;
+    const left = chart.convertFromPixel({ xAxisIndex: 0 }, layout.left);
+    const right = chart.convertFromPixel({ xAxisIndex: 0 }, chart.getWidth() - layout.right);
+    const show = right - left <= OE_TICK_SYMBOL_WINDOW;
+    if (show === showTickSymbols) return;
+    showTickSymbols = show;
+    chart.setOption({ series: priceSeries.map(({ key }) => ({ id: key, showSymbol: show })) });
+  }
+  function updateTickVisibility(event) {
+    selected = event.selected;
+    hide();
+  }
+  function move(event) {
+    const { offsetX: x, offsetY: y } = event;
+    const { left, right, top, lowerBottom } = layout;
+    const plotRight = chart.getWidth() - right;
+    const plotBottom = chart.getHeight() * (1 - lowerBottom / 100);
+    if (!(x >= left && x <= plotRight && y >= top && y <= plotBottom)) {
+      hide();
+      return;
+    }
+    const timeAt = (pixel) => chart.convertFromPixel({ xAxisIndex: 0 }, pixel);
+    const visible = markers.filter(({ name }) => selected[name] !== false);
+    const tick = visible.length && nearestOrderExecutionTick(ticks, timeAt(x), timeAt(left), timeAt(plotRight));
+    const lineX = tick ? chart.convertToPixel({ xAxisIndex: 0 }, tick.time) : x;
+    line.setShape({ x1: lineX, y1: top, x2: lineX, y2: plotBottom });
+    for (const { name, key, shape } of markers) {
+      if (tick && selected[name] !== false && tick[key] !== null) {
+        shape.setShape({ cx: lineX, cy: chart.convertToPixel({ yAxisIndex: 0 }, tick[key]) });
+        shape.show();
+      } else {
+        shape.hide();
+      }
+    }
+    if (tick) {
+      const rows = visible.map(({ name, key }) => {
+        const change = tick.changes[key];
+        const comparison = change === null ? "—" : `${change > 0 ? "+" : ""}${pct(change)}`;
+        return `${name}  ${fmt(tick[key]) || "—"}  ·  ${comparison}`;
+      });
+      const gap = tick.gap === null ? "—" : `${fmt(tick.gap)} 秒`;
+      detail.setStyle({ text: [tick.timestamp, `距前一 Tick  ${gap}`, "价格 / 较前一 Tick", ...rows].join("\n") });
+      detail.attr({
+        x: Math.max(left, Math.min(lineX + 10, plotRight - detail.getBoundingRect().width)),
+        y: top + 8,
+      });
+      detail.show();
+    } else {
+      detail.hide();
+    }
+    cursor.show();
+  }
+
+  zr.on("mousemove", move);
+  zr.on("globalout", hide);
+  chart.on("datazoom", updateZoom);
+  chart.on("legendselectchanged", updateTickVisibility);
+  return () => {
+    zr.off("mousemove", move);
+    zr.off("globalout", hide);
+    chart.off("datazoom", updateZoom);
+    chart.off("legendselectchanged", updateTickVisibility);
+    zr.remove(cursor);
+  };
+}
+function oeOrderStart(row, local) {
   const fields = local
-    ? ["accepted_at", "submitted_at", "initialized_at", "order_time", "write_time"]
+    ? ["submitted_at", "order_time", "initialized_at", "accepted_at", "write_time"]
     : ["order_time", "write_time"];
   for (const field of fields) {
-    const value = oeTime(row[field]);
-    if (value !== null) return value;
+    const time = oeTime(row[field]);
+    if (time !== null) {
+      const label = {
+        initialized_at: "本地初始化时间", accepted_at: "接受时间", write_time: "记录时间",
+      }[field] || "委托时间";
+      return { time, timestamp: row[field], label };
+    }
   }
   return null;
 }
@@ -2156,41 +2363,88 @@ function minuteCandleSeries(rows) {
     tooltip: { valueFormatter: (value) => fmt(value) },
   };
 }
-function orderLineSeries(row, source, rangeEnd, local = false) {
+function orderExecutionQuoteTooltip(ticks, time) {
+  const tick = ticks[orderExecutionTickIndex(ticks, time) - 1];
+  if (!tick) return "此前无行情 Tick";
+  return `行情 ${escapeHtml(tick.timestamp)}<br>买一 ${fmt(tick.bid) || "—"} · 卖一 ${fmt(tick.ask) || "—"} · 最新价 ${fmt(tick.price) || "—"}`;
+}
+function oeSideLabel(side) {
+  return { buy: "买入", sell: "卖出" }[String(side).toLowerCase()] || "—";
+}
+function orderLineSeries(row, source, rangeEnd, ticks) {
+  const local = source === "local";
   const start = oeOrderStart(row, local);
-  const price = Number(row.limit_price);
-  if (start === null || !Number.isFinite(price)) return null;
-  const end = local ? oeOrderEnd(row, rangeEnd) : rangeEnd;
-  const side = String(row.side || "").toLowerCase();
-  const sourceLabel = source === "broker" ? "券商" : "本地";
+  const price = orderExecutionPrice(row.limit_price);
+  if (!start || price === null) return null;
+  const end = Math.max(start.time, local ? oeOrderEnd(row, rangeEnd) : rangeEnd);
+  const sourceLabel = local ? "本地" : "券商";
+  const color = local ? "#b8a7ff" : "#6fb5ff";
+  const label = `${sourceLabel}委托 ${row.client_order_id}`;
   return {
-    name: `${sourceLabel}委托 ${row.client_order_id}`, type: "line",
-    showSymbol: false, connectNulls: false,
-    data: [[start, price], [end, price]],
-    lineStyle: {
-      color: side === "buy" ? "#ef5350" : "#26a69a",
-      width: source === "broker" ? 3 : 2,
-      type: source === "broker" ? "solid" : "dashed",
+    name: label, type: "custom", clip: true, z: 4,
+    itemStyle: { color },
+    encode: { x: [0, 1], y: 2 },
+    data: [[start.time, end, price]],
+    renderItem({ coordSys }, api) {
+      const [startX, y] = api.coord([api.value(0), api.value(2)]);
+      const [endX] = api.coord([api.value(1), api.value(2)]);
+      const right = coordSys.x + coordSys.width;
+      if (startX > right || endX < coordSys.x) return;
+      const children = [{
+        type: "line", shape: { x1: Math.max(startX, coordSys.x), y1: y, x2: Math.min(endX, right), y2: y },
+        style: { stroke: color, lineWidth: 2, lineDash: local ? [5, 3] : null },
+      }];
+      if (startX >= coordSys.x && startX <= right) {
+        children.push({
+          type: "rect", shape: { x: startX - 4, y: y - 4, width: 8, height: 8 },
+          style: { fill: local ? "#131924" : color, stroke: color, lineWidth: 1 },
+        });
+      }
+      return { type: "group", children };
     },
     emphasis: { focus: "series" },
-    tooltip: { valueFormatter: () => `${side} ${fmt(row.quantity)} @ ${fmt(row.limit_price)} · ${row.status}` },
+    tooltip: { formatter: () => [
+      `<b>${escapeHtml(label)}</b>`,
+      `${start.label} ${escapeHtml(start.timestamp)}`,
+      `${oeSideLabel(row.side)} ${fmt(row.quantity)} 股 · 委托价 ${fmt(price)}`,
+      orderExecutionQuoteTooltip(ticks, start.time),
+    ].join("<br>") },
   };
 }
-function tradeSeries(rows, source) {
+function tradeSeries(rows, source, ticks) {
   const broker = source === "broker";
+  const label = broker ? "券商成交" : "本地成交";
+  const fills = new Map();
+  for (const row of rows) {
+    const time = oeTime(row.trade_time || row.write_time);
+    const price = orderExecutionPrice(row.price);
+    if (time === null || price === null) continue;
+    const key = `${time}/${price}`;
+    if (!fills.has(key)) fills.set(key, { value: [time, price], trades: [] });
+    fills.get(key).trades.push(row);
+  }
   return {
-    name: broker ? "券商成交" : "本地成交", type: "scatter",
-    symbol: "circle", symbolSize: broker ? 12 : 10,
-    data: rows.map((row) => ({
-      value: [oeTime(row.trade_time || row.write_time), Number(row.price)],
-      meta: row,
-      itemStyle: {
-        color: broker ? (String(row.side).toLowerCase() === "buy" ? "#ef5350" : "#26a69a") : "transparent",
-        borderColor: String(row.side).toLowerCase() === "buy" ? "#ef5350" : "#26a69a",
-        borderWidth: broker ? 1 : 2,
-      },
-    })).filter((item) => item.value[0] !== null && Number.isFinite(item.value[1])),
-    tooltip: { formatter: (p) => `${p.seriesName}<br>${escapeHtml(p.data.meta.client_order_id)}<br>${fmt(p.data.meta.quantity)} @ ${fmt(p.data.meta.price)}` },
+    name: label, type: "scatter", z: 5, symbol: "diamond", symbolSize: broker ? 13 : 10,
+    data: Array.from(fills.values(), ({ value, trades }) => {
+      const sides = new Set(trades.map((row) => oeSideLabel(row.side)));
+      const color = sides.size === 1 && sides.has("买入") ? "#ef5350"
+        : sides.size === 1 && sides.has("卖出") ? "#26a69a" : "#b8a7ff";
+      return {
+        value, trades,
+        itemStyle: { color: broker ? color : "transparent", borderColor: broker ? "#fff" : color, borderWidth: 1.5 },
+        label: trades.length > 1 ? { show: true, position: "top", formatter: String(trades.length) } : undefined,
+      };
+    }),
+    tooltip: { formatter: ({ data: { value: [time, price], trades } }) => [
+      `<b>${label}</b> · 成交价 ${fmt(price)}`,
+      ...trades.map((row) => [
+        `${row.trade_time ? "成交时间" : "记录时间"} ${escapeHtml(row.trade_time || row.write_time)}`,
+        `${oeSideLabel(row.side)} ${fmt(row.quantity)} 股`,
+        row.trade_id && `成交 ${escapeHtml(row.trade_id)}`,
+        row.client_order_id && `订单 ${escapeHtml(row.client_order_id)}`,
+      ].filter(Boolean).join(" · ")),
+      orderExecutionQuoteTooltip(ticks, time),
+    ].join("<br>") },
   };
 }
 function renderOrderExecution(payload) {
@@ -2209,15 +2463,16 @@ function renderOrderExecution(payload) {
   ])).filter(Boolean);
   const series = [];
   if (layers.has("minute")) series.push(minuteCandleSeries(minutes));
-  if (layers.has("tick")) series.push({
-    name: "Tick 最新价", type: "line", showSymbol: false, sampling: "lttb",
-    data: ticks.map((row) => [oeTime(row.ts), row.last]), lineStyle: { color: "#f6c85f", width: 1 },
-  });
-  if (layers.has("bbo")) {
-    series.push({ name: "卖一", type: "line", showSymbol: false, sampling: "lttb",
-      data: ticks.map((row) => [oeTime(row.ts), row.a1]), lineStyle: { color: "#ff8a80", width: 1, opacity: 0.75 } });
-    series.push({ name: "买一", type: "line", showSymbol: false, sampling: "lttb",
-      data: ticks.map((row) => [oeTime(row.ts), row.b1]), lineStyle: { color: "#69f0ae", width: 1, opacity: 0.75 } });
+  const tickPrices = orderExecutionTickPrices(ticks);
+  const priceSeries = OE_PRICE_SERIES.filter(({ layer }) => layers.has(layer));
+  const showTickSymbols = rangeEnd - rangeStart <= OE_TICK_SYMBOL_WINDOW;
+  for (const { name, key, color, layer } of priceSeries) {
+    series.push({
+      id: key, name, type: "line", showSymbol: showTickSymbols, symbol: "circle", symbolSize: 4,
+      data: tickPrices.map((tick) => [tick.time, tick[key]]),
+      itemStyle: { color },
+      lineStyle: { color, width: 1, opacity: layer === "tick" ? 1 : 0.75 },
+    });
   }
   if (layers.has("depth")) {
     for (let level = 2; level <= 5; level += 1) {
@@ -2230,13 +2485,13 @@ function renderOrderExecution(payload) {
     }
   }
   if (layers.has("broker_orders")) {
-    payload.broker.orders.forEach((row) => { const item = orderLineSeries(row, "broker", rangeEnd); if (item) series.push(item); });
+    payload.broker.orders.forEach((row) => { const item = orderLineSeries(row, "broker", rangeEnd, tickPrices); if (item) series.push(item); });
   }
   if (layers.has("local_orders")) {
-    payload.local.orders.forEach((row) => { const item = orderLineSeries(row, "local", rangeEnd, true); if (item) series.push(item); });
+    payload.local.orders.forEach((row) => { const item = orderLineSeries(row, "local", rangeEnd, tickPrices); if (item) series.push(item); });
   }
-  if (layers.has("broker_trades")) series.push(tradeSeries(payload.broker.trades, "broker"));
-  if (layers.has("local_trades")) series.push(tradeSeries(payload.local.trades, "local"));
+  if (layers.has("broker_trades")) series.push(tradeSeries(payload.broker.trades, "broker", tickPrices));
+  if (layers.has("local_trades")) series.push(tradeSeries(payload.local.trades, "local", tickPrices));
   if (layers.has("local_events")) {
     series.push({
       name: "本地生命周期事件", type: "scatter", xAxisIndex: 1, yAxisIndex: 1,
@@ -2272,36 +2527,47 @@ function renderOrderExecution(payload) {
     });
   }
   const title = `${payload.stock_code}${payload.stock_name ? " " + payload.stock_name : ""} · ${payload.trade_date}`;
+  const layout = { left: 180, right: 30, top: 78, lowerBottom: 11 };
+  const timeAxis = {
+    // A value axis over epoch millis lets ECharts honor the exact 3-second minimum.
+    type: "value", min: rangeStart, max: rangeEnd, minInterval: OE_MIN_TIME_INTERVAL, splitNumber: 12,
+    axisLabel: { color: "#8a94a8", hideOverlap: true, formatter: (value) => OE_AXIS_CLOCK.format(value) },
+    splitLine: { show: false },
+  };
+  const zoom = {
+    xAxisIndex: [0, 1], filterMode: "weakFilter",
+    minValueSpan: Math.min(OE_MIN_TIME_INTERVAL, rangeEnd - rangeStart),
+  };
   const option = {
+    animation: false,
     backgroundColor: "transparent",
     title: { text: title, left: 10, textStyle: { color: "#d7dce6", fontSize: 14 } },
     tooltip: { trigger: "item", confine: true },
     legend: { type: "scroll", top: 28, left: 10, right: 10, textStyle: { color: "#8a94a8" } },
-    axisPointer: { link: [{ xAxisIndex: [0, 1] }] },
     grid: [
-      { left: 72, right: 30, top: 78, height: "58%" },
-      { left: 180, right: 30, top: "75%", height: "14%" },
+      { left: layout.left, right: layout.right, top: layout.top, height: "58%" },
+      { left: layout.left, right: layout.right, top: "75%", bottom: `${layout.lowerBottom}%` },
     ],
-    xAxis: [
-      { type: "time", min: rangeStart, max: rangeEnd, axisLabel: { color: "#8a94a8" }, splitLine: { show: false } },
-      { type: "time", min: rangeStart, max: rangeEnd, gridIndex: 1, axisLabel: { color: "#8a94a8" }, splitLine: { show: false } },
-    ],
+    xAxis: [{ ...timeAxis }, { ...timeAxis, gridIndex: 1 }],
     yAxis: [
       { type: "value", scale: true, axisLabel: { color: "#8a94a8" }, splitLine: { lineStyle: { color: "#2a3346" } } },
       { type: "category", gridIndex: 1, data: clientIds, axisLabel: { color: "#8a94a8", width: 150, overflow: "truncate" } },
     ],
     dataZoom: [
-      { type: "inside", xAxisIndex: [0, 1] },
-      { type: "slider", xAxisIndex: [0, 1], height: 18, bottom: 8 },
+      { ...zoom, type: "inside" },
+      { ...zoom, type: "slider", height: 18, bottom: 8, labelFormatter: (value) => OE_AXIS_CLOCK.format(value) },
     ],
     series,
   };
-  getChart("orderexec-chart").setOption(option, true);
+  const chart = getChart("orderexec-chart");
+  removeOrderExecutionCursor?.();
+  chart.setOption(option, true);
+  removeOrderExecutionCursor = bindOrderExecutionCursor(chart, tickPrices, layout, priceSeries, showTickSymbols);
 
   const coverage = payload.coverage;
   $("#orderexec-coverage").textContent = coverage.ticks_truncated
     ? `Tick 数据已达到 ${coverage.tick_limit.toLocaleString()} 条上限；诊断不完整，请缩短时间范围。`
-    : `Tick ${coverage.returned_ticks.toLocaleString()} 条；诊断使用完整返回范围。`;
+    : `米筐原始 Tick ${coverage.returned_ticks.toLocaleString()} 条 · 悬停查看相邻 Tick 的实际间隔`;
   const diagnostics = payload.diagnostics.map((row) => ({
     ...row,
     assessment: OE_ASSESSMENT[row.assessment] || row.assessment,
@@ -2322,20 +2588,57 @@ function renderOrderExecution(payload) {
     ...payload.local.trades.map((row) => ({ record_type: "trade", ...row })),
   ], tableOptions);
 }
+
+function setOrderExecutionFocus(row) {
+  orderExecutionFocus = row ? { row, scope: JSON.stringify(accountParams()) } : null;
+  $("#oe-focus").hidden = !row;
+  if (!row) {
+    $("#oe-focus-label").textContent = "";
+    return;
+  }
+  const time = row.decision_time ? `决策 ${row.decision_time}`
+    : row.initialized_at ? `本地初始化 ${row.initialized_at.slice(11)}`
+      : row.order_time ? `券商委托 ${row.order_time.slice(11)}` : "";
+  $("#oe-focus-label").textContent = [
+    `订单 ${row.client_order_id}`, row.venue_order_id && `券商订单 ${row.venue_order_id}`, time,
+  ].filter(Boolean).join(" · ");
+}
+
+function clearOrderExecutionResults() {
+  orderExecutionData = null;
+  removeOrderExecutionCursor?.();
+  removeOrderExecutionCursor = null;
+  charts["orderexec-chart"]?.clear();
+  for (const id of ["coverage", "diagnostics", "events", "broker", "local"]) {
+    $(`#orderexec-${id}`).replaceChildren();
+  }
+}
+
 async function plotOrderExecution() {
   const draw = ++orderExecutionDraw;
+  if (!state.account) return;
+  const account = accountParams();
+  const scope = JSON.stringify(account);
   const stockCode = $("#oe-code").value.trim().toUpperCase();
   const tradeDate = $("#oe-date").value;
+  const focused = orderExecutionFocus?.row;
+  if (focused && (orderExecutionFocus.scope !== scope
+      || focused.stock_code !== stockCode || focused.trade_date !== tradeDate)) {
+    setOrderExecutionFocus(null);
+    clearOrderExecutionResults();
+  }
   if (!stockCode || !tradeDate) { toast("请填写股票代码和交易日"); return; }
   const startTime = $("#oe-start").value;
   const endTime = $("#oe-end").value;
   try {
     const payload = await api("/api/order-execution", {
-      ...accountParams(), stock_code: stockCode, trade_date: tradeDate,
+      ...account, stock_code: stockCode, trade_date: tradeDate,
+      client_order_id: orderExecutionFocus?.row.client_order_id,
+      venue_order_id: orderExecutionFocus?.row.venue_order_id,
       start: startTime ? `${tradeDate}T${startTime}+08:00` : undefined,
       end: endTime ? `${tradeDate}T${endTime}+08:00` : undefined,
     });
-    if (draw !== orderExecutionDraw) return;
+    if (draw !== orderExecutionDraw || !state.account || scope !== JSON.stringify(accountParams())) return;
     orderExecutionData = payload;
     renderOrderExecution(payload);
   } catch (e) { if (draw === orderExecutionDraw) toast(e.message); }
@@ -2362,6 +2665,11 @@ document.addEventListener("click", (event) => {
   if (!owner) $("#oe-layer-ms").classList.remove("open");
 });
 $("#oe-plot").addEventListener("click", plotOrderExecution);
+$("#oe-clear-focus").addEventListener("click", () => {
+  setOrderExecutionFocus(null);
+  clearOrderExecutionResults();
+  plotOrderExecution();
+});
 
 // ---------------------------------------------------------------------------
 // K-line tab

@@ -8,6 +8,7 @@ from web import opening_auction_report
 from web.opening_auction_report import SHANGHAI, query_opening_auction_orders
 
 DAY = date(2026, 12, 2)
+PRIOR_SESSIONS = ["2026-11-25", "2026-11-26", "2026-11-27", "2026-11-30", "2026-12-01"]
 
 
 def at(hour: int, minute: int, second: int = 0) -> datetime:
@@ -84,6 +85,12 @@ class MySqlFixture:
 
 class ClickHouseFixture:
     def __init__(self) -> None:
+        self.calendar = PRIOR_SESSIONS
+        self.daily = [
+            dict(trade_day=day, source_code="688231.SH", circulating_market_cap=index * 1e8,
+                 total_market_cap=index * 2e8, turnover_rate=index / 100)
+            for index, day in enumerate(self.calendar, start=1)
+        ]
         self.ticks = [
             dict(event_ns=ns(at(9, 24, 58)) + 706_000_000, open=0, volume=0,
                  a1=18.16, b1=18.16, a1_v=1325, b1_v=1325, b2_v=0, a2_v=225),
@@ -92,6 +99,18 @@ class ClickHouseFixture:
         ]
 
     def query(self, sql):
+        if "FROM dwd_trade_calendar" in sql:
+            assert "is_open = 1" in sql
+            assert "cal_date < toDate('2026-12-02')" in sql
+            assert "LIMIT 5" in sql
+            return [{"trade_day": day} for day in self.calendar]
+        if "FROM dws_stock_factor_wide" in sql:
+            assert "circ_mv * 10000.0 AS circulating_market_cap" in sql
+            assert "total_mv * 10000.0 AS total_market_cap" in sql
+            assert "turn_over / 100.0 AS turnover_rate" in sql
+            assert "'2026-11-28'" not in sql and "'2026-11-29'" not in sql
+            return [row for row in self.daily
+                    if f"(toDate('{row['trade_day']}'), '{row['source_code']}')" in sql]
         assert "(toDate('2026-12-02'), '688231.XSHG')" in sql
         assert "toUnixTimestamp64Nano" in sql
         return [{**tick, "trade_day": DAY.isoformat(), "order_book_id": "688231.XSHG"} for tick in self.ticks]
@@ -123,6 +142,9 @@ def test_auction_report_counts_only_auction_fills_and_keeps_other_outcomes():
 def test_auction_report_market_metrics_and_strict_asof_tick():
     row = report()[0]
     assert row["decision_time"] == "09:24:59.012000000"
+    assert row["venue_order_id"] == "V-auction-partial"
+    assert row["initialized_at"] == "2026-12-02T09:24:59"
+    assert row["order_time"] == "2026-12-02T09:24:59"
     assert (row["virtual_price"], row["virtual_qty"], row["open_price"], row["open_qty"]) == (18.16, 1300, 18.07, 2125)
     assert (row["transfer_ms"], row["to_decision_ms"]) == (800, 1012)
     assert row["order_virtual_rate"] == pytest.approx(2200 / 1300)
@@ -133,6 +155,27 @@ def test_auction_report_market_metrics_and_strict_asof_tick():
     assert (row["rq_time"], row["rq_price"], row["rq_qty"]) == ("09:24:58.706000000", 18.16, 1325)
     assert (row["rq_unmatched_qty"], row["rq_unmatched_side"]) == (225, "卖")
     assert (row["open_source"], row["open_capture_time"]) == ("ricequant", None)
+    assert (row["circulating_market_cap"], row["total_market_cap"]) == (5e8, 10e8)
+    assert row["average_turnover_rate_5d"] == pytest.approx(0.03)
+
+
+def test_auction_daily_metrics_use_each_order_dates_previous_five_sessions():
+    clickhouse = ClickHouseFixture()
+    clickhouse.calendar = [*PRIOR_SESSIONS, DAY.isoformat()]
+    clickhouse.daily.append(dict(clickhouse.daily[-1], trade_day=DAY.isoformat(), turnover_rate=0.08,
+                                 circulating_market_cap=6e8, total_market_cap=12e8))
+    code = "688231.SH"
+    later = date(2026, 12, 3)
+    metrics = opening_auction_report._prior_daily_metrics(clickhouse, {(DAY, code), (later, code)})
+    assert metrics[DAY, code]["average_turnover_rate_5d"] == pytest.approx(0.03)
+    assert metrics[DAY, code]["total_market_cap"] == 10e8
+    assert metrics[later, code]["average_turnover_rate_5d"] == pytest.approx(0.044)
+    assert metrics[later, code]["total_market_cap"] == 12e8
+
+    clickhouse.daily[-1]["turnover_rate"] = None
+    assert opening_auction_report._prior_daily_metrics(clickhouse, {(DAY, code), (later, code)})[
+        later, code
+    ]["average_turnover_rate_5d"] is None
 
 
 def test_missing_books_and_market_keep_orders_visible():
@@ -141,6 +184,7 @@ def test_missing_books_and_market_keep_orders_visible():
     row = next(r for r in report(clickhouse=clickhouse) if r["client_order_id"] == "cancel")
     assert row["identity_source"] == "broker_time"
     assert row["decision_time"] is None
+    assert row["order_time"] == "2026-12-02T09:24:59"
     assert row["auction_fill_rate"] == 0
     assert all(row[column] is None for column in ("open_qty", "fill_open_rate", "virtual_qty", "transfer_ms", "rq_time"))
 
@@ -164,6 +208,8 @@ def test_ricequant_query_keeps_one_asof_per_distinct_decision_and_each_opening_t
 
     class ReducedTickFixture(ClickHouseFixture):
         def query(self, sql):
+            if "FROM ricequant_stock_tick" not in sql:
+                return super().query(sql)
             assert f"('2026-12-02', '688231.XSHG', {opening}, {earlier})" in sql
             assert f"('2026-12-02', '688231.XSHG', {opening}, {later})" in sql
             assert "event_ns < cutoff_ns" in sql

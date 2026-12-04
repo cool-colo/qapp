@@ -16,8 +16,9 @@ from web.order_execution_report import tick_query
 def test_ricequant_order_book_id_is_explicit() -> None:
     assert ricequant_order_book_id("000001.SZ") == "000001.XSHE"
     assert ricequant_order_book_id("600000.sh") == "600000.XSHG"
+    assert ricequant_order_book_id("920001.BJ") == "920001.BJSE"
     with pytest.raises(ValueError, match="unsupported"):
-        ricequant_order_book_id("920001.BJ")
+        ricequant_order_book_id("000001.US")
 
 
 def test_report_window_must_stay_on_one_trading_date() -> None:
@@ -190,3 +191,59 @@ def test_report_keeps_broker_and_local_sources_separate() -> None:
     assert payload["local"]["decisions"][0]["client_order_id"] == "O-1"
     assert payload["market"]["ticks"][0]["a1"] == 10.0
     assert payload["diagnostics"][0]["marketable_tick_count"] == 1
+
+
+def test_report_can_focus_one_auction_order_and_its_related_records() -> None:
+    auction_time = datetime(2026, 7, 9, 9, 24, 59)
+    broker_order = {"client_order_id": "broker-id", "venue_order_id": "V-1", "order_time": auction_time}
+    local_order = {"client_order_id": "local-id", "venue_order_id": "V-1", "accepted_at": auction_time}
+    other_order = {"client_order_id": "other-id", "venue_order_id": "V-2", "order_time": auction_time}
+    data = {
+        "live_order": [broker_order, other_order],
+        "live_trade": [
+            {"trade_id": "T-1", "client_order_id": "trade-id", "venue_order_id": "V-1"},
+            {"trade_id": "T-2", **other_order},
+        ],
+        "live_order_realtime": [local_order, other_order],
+        "live_trade_realtime": [{"trade_id": "T-1", "client_order_id": "local-id"}],
+        "live_order_event": [
+            {"event_id": "E-1", "client_order_id": "local-id"},
+            {"event_id": "E-2", **other_order},
+        ],
+        "live_order_decision": [
+            {"decision_id": "D-1", "client_order_id": "local-id"},
+            {"decision_id": "D-2", "client_order_id": "replacement-id", "trigger_client_order_id": "local-id"},
+            {"decision_id": "D-3", **other_order},
+        ],
+    }
+
+    class FakeMySql:
+        def query(self, sql, params):
+            assert params == {
+                "account_id": "ACC", "trader_id": "TRADER",
+                "stock_code": "920001.BJ", "trade_date": "2026-07-09",
+            }
+            return next(rows for table, rows in data.items() if f"FROM {table} WHERE" in sql)
+
+    class FakeClickHouse:
+        def query(self, sql):
+            assert "'920001.BJSE'" in sql
+            assert "'2026-07-09 09:24:20'" in sql
+            assert "'2026-07-09 09:25:05'" in sql
+            return []
+
+    payload = query_order_execution(
+        FakeMySql(), FakeClickHouse(), account="ACC", trader="TRADER",
+        stock_code="920001.BJ", trading_date="2026-07-09",
+        start="2026-07-09T09:24:20+08:00", end="2026-07-09T09:25:05+08:00",
+        client_order_id="broker-id", venue_order_id="V-1",
+    )
+    assert [row["client_order_id"] for row in payload["broker"]["orders"]] == ["broker-id"]
+    assert [row["trade_id"] for row in payload["broker"]["trades"]] == ["T-1"]
+    assert [row["client_order_id"] for row in payload["local"]["orders"]] == ["local-id"]
+    assert [row["trade_id"] for row in payload["local"]["trades"]] == ["T-1"]
+    assert [row["event_id"] for row in payload["local"]["events"]] == ["E-1"]
+    assert [row["decision_id"] for row in payload["local"]["decisions"]] == ["D-1", "D-2"]
+    assert [row["client_order_id"] for row in payload["diagnostics"]] == ["broker-id"]
+    assert payload["diagnostics"][0]["broker_trade_count"] == 1
+    assert payload["diagnostics"][0]["interval_source"] == "local.accepted_at"

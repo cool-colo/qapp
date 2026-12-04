@@ -39,10 +39,12 @@ from web.db import ClickHouseClient, MySqlSource, quote_literal
 # rate converted to daily (rf_annual / TRADING_DAYS); annualization is × SQRT(252).
 ANNUAL_RISK_FREE = 0.02
 TRADING_DAYS = 252
+_CSI2000_OPEN_BASE_DATE = "2026-11-09"
 
 # Column order returned by RETURNS_SQL (all numeric except trade_date/week_label).
 RETURN_COLUMNS = [
     "trade_date",
+    "after_total_asset",
     "before_market_value",
     "after_market_value",
     "return_amount",
@@ -65,7 +67,7 @@ RETURN_COLUMNS = [
 
 _EMPTY_BENCHMARK_SQL = (
     "SELECT CAST(NULL AS DATE) AS trade_date, NULL AS close_price, "
-    "NULL AS pre_close, NULL AS daily_rate WHERE FALSE"
+    "NULL AS pre_close, NULL AS start_price, NULL AS daily_rate WHERE FALSE"
 )
 
 RETURNS_SQL = """
@@ -123,11 +125,12 @@ before_market AS (
 asset_nav_history AS (
     SELECT
         trade_date,
+        total_asset,
         market_value,
+        market_value + cash + frozen_cash AS unadjusted_net_value,
         -- Keep cash deposits in sync with scripts/calculate_daily_returns.py.
-        market_value + cash + frozen_cash
-            - CASE WHEN account_id = '8886569186' AND trade_date >= '2026-11-19'
-                   THEN 150000 ELSE 0 END AS net_value
+        CASE WHEN account_id = '8886569186' AND trade_date >= '2026-11-19'
+             THEN 150000 ELSE 0 END AS cash_deposit
     FROM live_asset_snapshot
     WHERE snapshot_type = 'after_trading'
         AND account_id = %(account_id)s
@@ -150,9 +153,10 @@ asset_nav_history AS (
 asset_nav AS (
     SELECT
         trade_date,
+        total_asset - cash_deposit AS after_total_asset,
         market_value,
-        net_value,
-        LAG(net_value) OVER (ORDER BY trade_date) AS previous_net_value
+        unadjusted_net_value - cash_deposit AS net_value,
+        LAG(unadjusted_net_value - cash_deposit) OVER (ORDER BY trade_date) AS previous_net_value
     FROM asset_nav_history
 ),
 after_market AS (
@@ -193,6 +197,7 @@ combined AS (
     SELECT
         d.trade_date,
         WEEKOFYEAR(d.trade_date) AS week_num,
+        an.after_total_asset,
         bm.before_market_value,
         am.after_market_value,
         r.return_amount,
@@ -207,7 +212,9 @@ combined AS (
         s.total_trade_amount,
         ck.daily_rate  AS csi2000_daily_rate,
         ck.close_price AS csi2000_close,
-        ck.pre_close   AS csi2000_preclose
+        ck.pre_close   AS csi2000_preclose,
+        ck.start_price AS csi2000_start_price,
+        d.trade_date = %(benchmark_open_date)s AS csi2000_uses_open
     FROM all_dates d
     LEFT JOIN before_market bm ON d.trade_date = bm.trade_date
     LEFT JOIN after_market  am ON d.trade_date = am.trade_date
@@ -227,8 +234,8 @@ windowed AS (
         net_value - FIRST_VALUE(previous_net_value) OVER w AS week_cum_return_amount,
         net_value / NULLIF(FIRST_VALUE(previous_net_value) OVER w, 0) - 1
             AS week_cum_strat_rate,
-        (csi2000_close - FIRST_VALUE(csi2000_preclose) OVER w)
-            / NULLIF(FIRST_VALUE(csi2000_preclose) OVER w, 0) AS week_cum_csi2000_rate,
+        CAST(csi2000_close - FIRST_VALUE(csi2000_start_price) OVER w AS DECIMAL(38, 16))
+            / NULLIF(FIRST_VALUE(csi2000_start_price) OVER w, 0) AS week_cum_csi2000_rate,
         -- Expanding (cumulative) risk metrics over the full period up to this row
         -- (ordered by trade_date, NOT partitioned by week). Sample std (n-1);
         -- Sharpe uses a 2%% annual risk-free rate converted to daily (0.02/252).
@@ -249,6 +256,7 @@ windowed AS (
 )
 SELECT
     w.trade_date                                          AS trade_date,
+    w.after_total_asset                                   AS after_total_asset,
     w.before_market_value                                 AS before_market_value,
     w.after_market_value                                  AS after_market_value,
     w.return_amount                                       AS return_amount,
@@ -258,6 +266,8 @@ SELECT
     w.csi2000_daily_rate                                  AS csi2000_daily_rate,
     w.csi2000_close                                       AS csi2000_close,
     w.csi2000_preclose                                    AS csi2000_preclose,
+    w.csi2000_start_price                                 AS csi2000_start_price,
+    w.csi2000_uses_open                                    AS csi2000_uses_open,
     (w.strat_daily_rate - w.csi2000_daily_rate)           AS excess_daily_rate,
     w.daily_volatility                                    AS daily_volatility,
     (w.daily_volatility * SQRT(252))                      AS annual_volatility,
@@ -312,6 +322,7 @@ def query_returns(
     mysql: MySqlSource,
     clickhouse: ClickHouseClient,
     *,
+    source: str,
     account_id: str,
     trader_id: str,
     start_date: str,
@@ -323,12 +334,16 @@ def query_returns(
     if start_date > end_date:
         raise ValueError("start_date must not be after end_date")
     suffix = instrument_suffix or derive_instrument_suffix(mysql, account_id, trader_id)
+    open_base_date = (
+        _CSI2000_OPEN_BASE_DATE if source == "实盘" and account_id == "8886569186" else None
+    )
     params: dict[str, Any] = {
         "account_id": account_id,
         "trader_id": trader_id,
         "start_date": start_date,
         "end_date": end_date,
         "instrument_suffix": suffix,
+        "benchmark_open_date": open_base_date,
     }
     benchmark = clickhouse.query(csi2000_query(start_date, end_date))
     selects = []
@@ -336,15 +351,26 @@ def query_returns(
         params[f"benchmark_date_{i}"] = row["trade_date"]
         # MySQL NAV values are Decimal. Bind market numbers as decimal literals
         # too, so period summaries can subtract the two return rates directly.
-        for parameter, column in (
-            ("close", "close_price"), ("preclose", "pre_close"), ("rate", "daily_rate"),
+        close_price = row["close_price"]
+        pre_close = row["pre_close"]
+        start_price = pre_close
+        daily_rate = row["daily_rate"]
+        if row["trade_date"] == open_base_date:
+            start_price = row["open_price"]
+            daily_rate = (
+                Decimal(str(close_price)) / Decimal(str(start_price)) - 1
+                if close_price is not None and start_price is not None else None
+            )
+        for parameter, value in (
+            ("close", close_price), ("preclose", pre_close),
+            ("start", start_price), ("rate", daily_rate),
         ):
-            value = row[column]
             params[f"benchmark_{parameter}_{i}"] = Decimal(str(value)) if value is not None else None
         selects.append(
             f"SELECT CAST(%(benchmark_date_{i})s AS DATE) AS trade_date, "
             f"%(benchmark_close_{i})s AS close_price, "
             f"%(benchmark_preclose_{i})s AS pre_close, "
+            f"%(benchmark_start_{i})s AS start_price, "
             f"%(benchmark_rate_{i})s AS daily_rate",
         )
     benchmark_sql = "\n    UNION ALL\n    ".join(selects) if selects else _EMPTY_BENCHMARK_SQL
@@ -363,7 +389,7 @@ def csi2000_query(start_date: str, end_date: str) -> str:
     return f"""
     WITH daily AS (
         SELECT trading_date AS trade_date,
-               argMax(tuple(close, prev_close),
+               argMax(tuple(close, prev_close, open),
                       tuple(_ingest_time, _batch_id, _record_hash)) AS prices
         FROM ricequant_index_daily
         WHERE order_book_id = '932000.INDX'
@@ -371,14 +397,16 @@ def csi2000_query(start_date: str, end_date: str) -> str:
         GROUP BY trading_date
     ), benchmark AS (
         SELECT trade_date, tupleElement(prices, 1) AS close_price,
-               tupleElement(prices, 2) AS pre_close
+               tupleElement(prices, 2) AS pre_close,
+               tupleElement(prices, 3) AS open_price
         FROM daily
         WHERE trade_date BETWEEN toDate({start}) AND toDate({end})
         UNION ALL
         SELECT trade_date, tupleElement(prices, 1) AS close_price,
                (SELECT tupleElement(prices, 1) FROM daily
                 WHERE trade_date < toDate(now('Asia/Shanghai'))
-                ORDER BY trade_date DESC LIMIT 1) AS pre_close
+                ORDER BY trade_date DESC LIMIT 1) AS pre_close,
+               NULL AS open_price
         FROM (
             SELECT trade_date,
                    argMax(tuple(close), tuple(datetime, received_at, event_id)) AS prices
@@ -399,6 +427,7 @@ def csi2000_query(start_date: str, end_date: str) -> str:
     SELECT toString(trade_date) AS trade_date,
            if(isFinite(close_price) AND close_price > 0, close_price, NULL) AS close_price,
            if(isFinite(pre_close) AND pre_close > 0, pre_close, NULL) AS pre_close,
+           if(isFinite(open_price) AND open_price > 0, open_price, NULL) AS open_price,
            if(isFinite(close_price) AND close_price > 0
               AND isFinite(pre_close) AND pre_close > 0,
               close_price / pre_close - 1, NULL) AS daily_rate
@@ -430,11 +459,22 @@ def build_return_summary(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
         else None
     )
 
-    benchmark_rate = None
-    benchmark_initial = first.get("csi2000_preclose")
+    benchmark_initial = first.get("csi2000_start_price")
     benchmark_final = last.get("csi2000_close")
-    if benchmark_initial is not None and benchmark_initial != 0 and benchmark_final is not None:
-        benchmark_rate = benchmark_final / benchmark_initial - 1
+    # If the opening override is inside the period, scale the initial price by
+    # the overnight move so the endpoint ratio excludes that move.
+    opening_row = next((row for row in nav_rows[1:] if row.get("csi2000_uses_open")), None)
+    if opening_row is not None:
+        pre_close = opening_row["csi2000_preclose"]
+        open_price = opening_row["csi2000_start_price"]
+        benchmark_initial = (
+            benchmark_initial * open_price / pre_close
+            if benchmark_initial and open_price and pre_close else None
+        )
+    benchmark_rate = (
+        benchmark_final / benchmark_initial - 1
+        if benchmark_initial and benchmark_final is not None else None
+    )
     excess_rate = (
         period_rate - benchmark_rate
         if period_rate is not None and benchmark_rate is not None

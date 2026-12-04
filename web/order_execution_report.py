@@ -16,6 +16,7 @@ from web.db import actual_local_fill_filter
 from web.db import jsonable_rows
 from web.db import quote_identifier
 from web.db import quote_literal
+from web.db import ricequant_order_book_id
 
 
 STATUS_TIME_COLUMNS = (
@@ -38,15 +39,6 @@ TERMINAL_TIME_COLUMNS = ("rejected_at", "canceled_at", "expired_at", "filled_at"
 DEFAULT_TICK_LIMIT = 30_000
 MAX_TICK_LIMIT = 100_000
 SHANGHAI = ZoneInfo("Asia/Shanghai")
-
-
-def ricequant_order_book_id(stock_code: str) -> str:
-    code = str(stock_code).strip().upper()
-    if code.endswith(".SZ"):
-        return f"{code[:-3]}.XSHE"
-    if code.endswith(".SH"):
-        return f"{code[:-3]}.XSHG"
-    raise ValueError(f"unsupported RiceQuant stock code: {stock_code!r}")
 
 
 def parse_report_window(
@@ -130,6 +122,8 @@ def query_order_execution(
     start: str | None = None,
     end: str | None = None,
     tick_limit: int = DEFAULT_TICK_LIMIT,
+    client_order_id: str | None = None,
+    venue_order_id: str | None = None,
 ) -> dict[str, Any]:
     if tick_limit < 1 or tick_limit > MAX_TICK_LIMIT:
         raise ValueError(f"tick_limit must be between 1 and {MAX_TICK_LIMIT}")
@@ -214,6 +208,29 @@ def query_order_execution(
         params,
     )
 
+    if client_order_id:
+        order_ids = {client_order_id}
+        if venue_order_id:
+            order_ids.update(
+                row["client_order_id"] for row in (*broker_orders, *local_orders)
+                if row.get("client_order_id") and row.get("venue_order_id") == venue_order_id
+            )
+
+        def matches(row: dict[str, Any]) -> bool:
+            return row.get("client_order_id") in order_ids or (
+                bool(venue_order_id) and row.get("venue_order_id") == venue_order_id
+            )
+
+        broker_orders = [row for row in broker_orders if matches(row)]
+        broker_trades = [row for row in broker_trades if matches(row)]
+        local_orders = [row for row in local_orders if matches(row)]
+        local_trades = [row for row in local_trades if matches(row)]
+        events = [row for row in events if matches(row)]
+        decisions = [
+            row for row in decisions
+            if matches(row) or row.get("trigger_client_order_id") in order_ids
+        ]
+
     if start is None and end is None:
         start_at, end_at = _automatic_window(
             trading_date,
@@ -239,6 +256,7 @@ def query_order_execution(
         start_at,
         end_at,
         complete_ticks=not truncated,
+        venue_order_id=venue_order_id if client_order_id else None,
     )
     return {
         "stock_code": stock_code,
@@ -318,16 +336,32 @@ def build_diagnostics(
     window_end: datetime,
     *,
     complete_ticks: bool,
+    venue_order_id: str | None = None,
 ) -> list[dict[str, Any]]:
     local_by_id = {str(row["client_order_id"]): row for row in local_orders}
+    broker_ids = {str(row["client_order_id"]) for row in broker_orders}
+    linked_broker_id = None
+    linked_local = None
+    if venue_order_id:
+        broker_matches = [row for row in broker_orders if row.get("venue_order_id") == venue_order_id]
+        local_matches = [row for row in local_orders if row.get("venue_order_id") == venue_order_id]
+        if len(broker_matches) == 1:
+            linked_broker_id = str(broker_matches[0]["client_order_id"])
+        if len(local_matches) == 1 and str(local_matches[0]["client_order_id"]) not in broker_ids:
+            linked_local = local_matches[0]
     trades_by_order: dict[str, list[dict[str, Any]]] = {}
     for trade in broker_trades:
-        trades_by_order.setdefault(str(trade["client_order_id"]), []).append(trade)
+        trade_order_id = str(trade["client_order_id"])
+        if linked_broker_id and trade_order_id not in broker_ids and trade.get("venue_order_id") == venue_order_id:
+            trade_order_id = linked_broker_id
+        trades_by_order.setdefault(trade_order_id, []).append(trade)
     parsed_ticks = [(_as_datetime(row.get("ts")), row) for row in ticks]
     result: list[dict[str, Any]] = []
     for broker in broker_orders:
         client_order_id = str(broker["client_order_id"])
         local = local_by_id.get(client_order_id)
+        if local is None and client_order_id == linked_broker_id:
+            local = linked_local
         start_at, interval_source = _active_start(broker, local, window_start)
         end_at = _active_end(local, window_end)
         active = [row for ts, row in parsed_ticks if ts is not None and start_at <= ts <= end_at]

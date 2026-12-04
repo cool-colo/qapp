@@ -166,6 +166,25 @@ class HoldingExclusionTest(unittest.TestCase):
         self.assertIsNone(reason)
         self.assertEqual(strategy.signal_events, [])
 
+    def test_same_day_entry_does_not_trigger_trailing_against_an_old_peak(self) -> None:
+        instrument_id = "000001.SZ.QMT"
+        trading_date = date(2026, 7, 8)
+        strategy = self._make_stub(
+            active_positions={instrument_id: {"entry_price": 13.36, "high_price": 83.100846}},
+            today_open={instrument_id: 12.32},
+            last_close={instrument_id: 13.27},
+        )
+        strategy.config.stop_loss = 0.20
+        strategy.config.trailing_take_profit = 0.06
+        strategy.config.trailing_take_profit_start = 0.15
+
+        reason = strategy._holding_exclusion(
+            trading_date, date(2026, 7, 7), instrument_id, 1, span_start_date=trading_date,
+        )
+
+        self.assertIsNone(reason)
+        self.assertEqual(strategy.signal_events, [])
+
     def test_suspended_holding_is_excluded(self) -> None:
         instrument_id = "000001.SZ.QMT"
         strategy = self._make_stub(
