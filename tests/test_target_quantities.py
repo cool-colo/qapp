@@ -1131,7 +1131,7 @@ class TargetQuantityStrategyTest(unittest.TestCase):
             strategy._subscribed_order_book_depth_instruments,
             {str(INST_A), str(INST_B)},
         )
-        self.assertEqual(strategy._sleep_calls, [10.0])
+        self.assertEqual(strategy._sleep_calls, [5.0])
 
     def test_update_target_keeps_existing_depth_subscriptions(self) -> None:
         strategy = self.make_strategy()
@@ -1152,7 +1152,7 @@ class TargetQuantityStrategyTest(unittest.TestCase):
             strategy._subscribed_order_book_depth_instruments,
             {str(INST_A), str(INST_B)},
         )
-        self.assertEqual(strategy._sleep_calls, [10.0])
+        self.assertEqual(strategy._sleep_calls, [5.0])
 
     def test_update_target_never_unsubscribes_fixed_depth_probe(self) -> None:
         strategy = self.make_strategy()

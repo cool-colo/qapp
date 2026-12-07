@@ -191,7 +191,7 @@ def replay_fixture(*, persister=None, final_results=True, continuous=False,
 
 class OpeningAuctionTest(unittest.TestCase):
     def test_replay_captures_planning_only_and_preserves_received_tick_updates(self):
-        planning_ns = timestamp("2026-07-08 09:24:25")
+        planning_ns = timestamp("2026-07-08 09:24:20")
         execution_ns = timestamp("2026-07-08 09:24:58")
         instruments = {code: parse_equity(code, {}, 0, 0)
                        for code in ("000001.SZ", "000002.SZ")}
@@ -208,7 +208,7 @@ class OpeningAuctionTest(unittest.TestCase):
         ]
         events, quotes = prepare_tick_replay_event_data(
             SimpleNamespace(exchange_timezone="Asia/Shanghai"), rows, instruments,
-            auction_start_time="09:24:25",
+            auction_start_time="09:24:20",
         )
         captures = [event.data for event in events if event.data.opening_auction_snapshot]
         self.assertEqual(len(captures), 1)

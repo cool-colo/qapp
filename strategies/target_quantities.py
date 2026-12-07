@@ -1400,7 +1400,7 @@ class TargetQuantityStrategy(TargetStateOwner, Strategy):
             self._wait_for_order_book_depth_subscriptions()
 
     def _wait_for_order_book_depth_subscriptions(self) -> None:
-        self._sleep(10.0)
+        self._sleep(5.0)
 
     @staticmethod
     def _target_quantities_log_detail(quantities: dict[str, Decimal]) -> str:
