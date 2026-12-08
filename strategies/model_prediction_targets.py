@@ -81,6 +81,7 @@ class TargetModelPredictionsStrategyConfig(TargetQuantityStrategyConfig, kw_only
     process_targets_on_timer: bool = False
     process_targets_interval_secs: float = 2.0
     auto_replan_enabled: bool = True
+    price_limit_replan_windows: str | None = None
     scheduled_replan_times: tuple[str, ...] = ()
     task_orchestration_config: str = "configs/task_orchestration.yaml"
 
@@ -143,7 +144,9 @@ class TargetModelPredictionsStrategy(OrchestratedStrategyMixin, TargetQuantitySt
         self.signal_events: list[ModelPredictionSignalEvent] = []
         self._auto_replan_enabled = config.auto_replan_enabled
         self._replan_triggers = ReplanTriggerTracker()
-        self._price_limit_replan_triggers = PriceLimitReplanTriggerPolicy(self._replan_triggers)
+        self._price_limit_replan_triggers = PriceLimitReplanTriggerPolicy(
+            self._replan_triggers, config.price_limit_replan_windows,
+        )
         self._planning_attempt_persister = None
         self._committed_plan_loader = None
         self._latest_planning_inputs: dict[str, Any] = {}
@@ -169,12 +172,12 @@ class TargetModelPredictionsStrategy(OrchestratedStrategyMixin, TargetQuantitySt
                                       bypass_pause=bypass_pause, bypass_replanning=True)
 
     def request_replanning(self) -> str:
-        from strategies.replan_triggers import ExecutionWindowReplanValidity
-        validity = ExecutionWindowReplanValidity()
-        if not validity.allows(self, self._clock_date(), starting=True):
-            raise ValueError("manual replanning requires execution and cancellation windows")
-        return self.orchestration.request("manual_replan", validity,
-                                          expires_ns=self.orchestration.deadline())
+        from strategies.replan_triggers import CancellationWindowReplanValidity
+        validity = CancellationWindowReplanValidity()
+        deadline = validity.deadline(self)
+        if deadline is None or not validity.allows(self, self._clock_date(), starting=True):
+            raise ValueError("manual replanning requires an open cancellation window")
+        return self.orchestration.request("manual_replan", validity, expires_ns=deadline)
 
     def set_auto_replan_enabled(self, enabled: bool) -> None:
         if not isinstance(enabled, bool):

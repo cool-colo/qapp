@@ -13,9 +13,11 @@
   not force another attempt.
 - Automatic replanning respects trading/target-update pauses and
   `auto_replan_enabled`. Manual replanning ignores the automatic switch and may run
-  while the user has paused trading or target updates. Both require execution and
-  cancellation windows for ordinary price-limit/manual requests. Scheduled requests
-  use the continuous-session validity described below. All preserve independent pause settings.
+  while the user has paused trading or target updates. Manual requests use the
+  cancellation windows for admission and result acceptance. Price-limit requests
+  require the cancellation windows at admission and use their configured planning
+  windows, defaulting to the execution windows. Scheduled requests use the
+  continuous-session validity described below. All preserve independent pause settings.
 - Manual sell/sell-all target versions suppress automatic replanning until the next
   ordinary model target refresh replaces them. An explicit manual replan may still
   replace those targets; no additional pause or resume control is required.
@@ -26,8 +28,8 @@
 - Cancel strategy-owned active and inflight orders, wait for terminal status, await
   fresh Nautilus execution reconciliation and a quiet callback interval, then capture
   the planning snapshot. A cancellation/reconciliation failure aborts planning.
-  Reject a result if execution activity changed during optimization or the execution
-  window/date has ended. Restore ordinary execution after completion or failure.
+  Reject a result if execution activity changed during optimization or the request's
+  validity window/date has ended. Restore ordinary execution after completion or failure.
 - Cancellation completion also finalizes requests canceled before coroutine entry.
   Cleanup is idempotent and scoped to the request, so a delayed completion cannot
   release another request's gate. For an entered coroutine, cancellation of the
@@ -199,9 +201,9 @@ deduplicates HH:MM/HH:MM:SS strings; times outside [09:30,11:30) or [13:00,15:00
 are rejected. Nontrading days and missing same-day targets skip the event. Empty
 accepted targets are eligible. Initial planning keeps its existing entry points.
 
-Price-limit and scheduled trigger policies submit to the same coordinator. Each
-attempt carries its validity policy: ordinary requests keep the execution/cancel
-window requirements, while scheduled requests expire at the end of the originating
+Price-limit, manual and scheduled requests submit to the same runtime. Each attempt
+carries its validity policy. Manual requests expire at the end of the current
+local cancellation window. Scheduled requests expire at the end of the originating
 continuous session. Active/inflight orders always require a legal cancellation
 window, regardless of trigger. Without active orders, scheduled planning can proceed
 outside the cancellation and execution windows; it still reconciles and waits for

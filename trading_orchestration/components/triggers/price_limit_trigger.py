@@ -1,4 +1,5 @@
 from task_orchestration.models import Proposal
+from strategies.replan_triggers import PriceLimitWindowReplanValidity
 
 
 class PriceLimitTrigger:
@@ -13,9 +14,13 @@ class PriceLimitTrigger:
                 "exposure_correction", "auction_planning", "daily_planning",
                 "manual_replan", "scheduled_replan", "price_limit_replan"}:
             return None
-        values = host._price_limit_replan_triggers.collect(host, host._clock_date())
+        policy = host._price_limit_replan_triggers
+        values = policy.collect(host, host._clock_date())
         if values:
-            return Proposal(repr(values), host._price_limit_replan_triggers.validity,
-                            self.bridge.deadline())
+            validity = policy.validity
+            deadline = (validity.deadline(host) if isinstance(validity, PriceLimitWindowReplanValidity)
+                        else self.bridge.deadline())
+            if deadline is not None:
+                return Proposal(repr(values), validity, deadline)
         return None
 

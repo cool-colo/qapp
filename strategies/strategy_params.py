@@ -55,6 +55,7 @@ class StrategyParams:
     trailing_take_profit: float = 0.0
     trailing_take_profit_start: float = 0.0
     auto_replan_enabled: bool = True
+    price_limit_replan_windows: str | None = None
     scheduled_replan_times: tuple[str, ...] = ()
     task_orchestration_config: str = "configs/task_orchestration.yaml"
     min_listed_days: int = 120
@@ -149,12 +150,16 @@ class StrategyParams:
     def __post_init__(self) -> None:
         from strategies.cancellation import validate_cancel_config
         from strategies.opening_auction import validate_auction_config
-        from strategies.replan_triggers import normalize_scheduled_replan_times
+        from strategies.replan_triggers import (
+            normalize_scheduled_replan_times,
+            validate_price_limit_replan_windows,
+        )
 
         if not isinstance(self.task_orchestration_config, str) or not self.task_orchestration_config.strip():
             raise ValueError("task_orchestration_config must name a configuration file; orchestration is required")
         validate_cancel_config(self)
         validate_auction_config(self)
+        validate_price_limit_replan_windows(self.price_limit_replan_windows)
         object.__setattr__(self, "scheduled_replan_times",
                            normalize_scheduled_replan_times(self.scheduled_replan_times))
         if not isinstance(self.auto_replan_enabled, bool):

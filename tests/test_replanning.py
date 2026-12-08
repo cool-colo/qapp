@@ -22,6 +22,7 @@ from backtests.target_model_predictions.run_backtest import BacktestTargetModelP
 from strategies.replan_triggers import ReplanTriggerTracker, price_limit_state
 from strategies.model_target_planners.risk_manager import RiskManagerModelTargetPlanner
 from strategies.replanning import PlanningAttempt, ReplanningBusyError, planning_json
+from strategies.strategy_params import StrategyParams
 from strategies.model_target_planners import ModelTargetPlanningContext, ModelTargetInstrumentContext
 from strategies.model_target_planners import ModelTargetPlan, TargetInfo, TargetContext
 from strategies.trading_control import SELL_REASON, SELL_ALL_REASON
@@ -363,6 +364,118 @@ class ReplanningTests(unittest.TestCase):
             self.assertEqual(records[-1]["status"], "committed")
         finally:
             engine.dispose()
+
+    def test_price_limit_replan_before_normal_execution_in_tick_replay(self):
+        from backtests.data_providers.historical_ticks import HistoricalTick
+
+        params = StrategyParams.from_yaml("configs/strategy_topn.yaml")
+        start = timestamp("2026-07-08 13:50:00")
+        execution_start = timestamp("2026-07-08 14:30:00")
+
+        def add_limit_quotes(rows):
+            quotes = []
+            for ts in (start - 1_000_000_000, start, start + 4_000_000_000):
+                quotes.append(HistoricalTick("000001.SZ", "quote", ts, ts, 11, 11, 10000, 10000, 10, 10))
+                quotes.append(HistoricalTick("000002.SZ", "quote", ts, ts, 20, 20.01, 10000, 10000, 20, 20))
+            return [*rows, *quotes]
+
+        engine, strategy, planner, _ = replay_fixture(
+            auction_enabled=False, continuous=True, transform_rows=add_limit_quotes,
+            transform_config=lambda config: type(config)(
+                **{**config.dict(), "price_limit_replan_windows": params.price_limit_replan_windows},
+            ),
+        )
+        records = []
+        original_plan = planner.plan
+
+        def plan(request):
+            if not planner.requests:
+                return original_plan(request)
+            planner.requests.append(request)
+            return ModelTargetPlan(DAY, request.signal_date, [
+                TargetInfo("000002.SZ", None, 500, TargetContext(), None, B, False),
+            ], "replanned")
+
+        def archive(attempt, _plan):
+            if attempt.validity.kind == "price_limit_window":
+                records.append((strategy.clock.timestamp_ns(), attempt.status, attempt.error))
+
+        planner.plan = plan
+        strategy.configure_planning_archive(archive)
+        try:
+            engine.run()
+            queued_at = [action["time_ns"] for action in strategy.orchestration.engine.actions(limit=1000)
+                         if action["task_id"] == "price_limit_replan" and action["action"] == "QUEUED"]
+            self.assertEqual(len(queued_at), 1, queued_at)
+            self.assertGreaterEqual(queued_at[0], start)
+            self.assertEqual([status for _, status, _ in records], ["planning", "committed"], records)
+            self.assertTrue(all(start <= ts < execution_start for ts, _, _ in records))
+            orders = engine.cache.orders()
+            self.assertTrue(orders)
+            self.assertTrue(all(order.ts_init >= execution_start for order in orders))
+        finally:
+            engine.dispose()
+
+
+class ManualReplanWindowTests(unittest.TestCase):
+    def test_manual_replan_uses_both_configured_cancel_windows(self):
+        from msgspec.structs import replace as replace_config
+
+        engine, strategy, _, _ = replay_fixture(
+            auction_enabled=False,
+            transform_config=lambda config: replace_config(
+                config, cancel_windows="10:00-11:00,13:45-14:40",
+                exchange_cancel_windows="10:01-11:00,13:46-14:40",
+            ),
+        )
+        self.addCleanup(engine.dispose)
+        with patch.object(strategy.orchestration, "request", return_value="request") as request:
+            for now, exchange in (("12:00:00", "10:30:00"), ("13:45:59", "13:45:59"),
+                                  ("14:40:00", "14:39:59")):
+                strategy.clock.set_time(timestamp(f"2026-07-08 {now}"))
+                strategy._last_market_data_ts_event = timestamp(f"2026-07-08 {exchange}")
+                with self.assertRaisesRegex(ValueError, "requires an open cancellation window"):
+                    strategy.request_replanning()
+            request.assert_not_called()
+
+            strategy.clock.set_time(timestamp("2026-07-08 13:50:00"))
+            strategy._last_market_data_ts_event = timestamp("2026-07-08 13:50:00")
+            self.assertFalse(strategy._within_execution_window())
+            self.assertEqual(strategy.request_replanning(), "request")
+            self.assertEqual(request.call_args.kwargs["expires_ns"], timestamp("2026-07-08 14:40:00"))
+
+    def test_manual_replan_commits_before_normal_execution_in_tick_replay(self):
+        request_at = timestamp("2026-07-08 13:50:00")
+        execution_start = timestamp("2026-07-08 14:30:00")
+
+        class ManualReplanStrategy(BacktestTargetModelPredictionsStrategy):
+            def on_quote_tick(self, tick):
+                super().on_quote_tick(tick)
+                if tick.ts_event == request_at and str(tick.instrument_id) == A:
+                    self.request_replanning()
+
+        def add_afternoon_quotes(rows):
+            return [*rows, *(replace(row, ts_event=request_at, ts_init=request_at)
+                             for row in rows if row.kind == "quote" and row.ts_event == execution_start)]
+
+        engine, strategy, _, _ = replay_fixture(
+            auction_enabled=False, continuous=True, transform_rows=add_afternoon_quotes,
+            strategy_type=ManualReplanStrategy,
+        )
+        self.addCleanup(engine.dispose)
+        committed_at = []
+
+        def archive(attempt, plan):
+            if attempt.source == "manual" and attempt.status == "committed":
+                committed_at.append(strategy.clock.timestamp_ns())
+
+        strategy.configure_planning_archive(archive)
+        engine.run()
+        self.assertEqual(len(committed_at), 1, committed_at)
+        self.assertLess(committed_at[0], execution_start)
+        orders = engine.cache.orders()
+        self.assertTrue(orders)
+        self.assertTrue(all(order.ts_init >= execution_start for order in orders))
 
 
 class ReplanningArchiveTests(unittest.TestCase):

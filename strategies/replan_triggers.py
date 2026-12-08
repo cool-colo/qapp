@@ -8,6 +8,8 @@ import re
 from typing import Protocol
 from zoneinfo import ZoneInfo
 
+from strategies.cancellation import A_SHARE_CANCEL_WINDOWS, parse_cancel_windows
+
 
 PRICE_COMPARISON_TOLERANCE = 1e-6
 
@@ -42,6 +44,30 @@ def _local_now(host) -> datetime:
     return host.clock.utc_now().astimezone(ZoneInfo(host.config.timezone_name))
 
 
+def _window_deadline(host, windows: str) -> int | None:
+    now = _local_now(host)
+    end = next((end for start, end in parse_cancel_windows(windows) if start <= now.time() < end), None)
+    if end is None:
+        return None
+    end_at = datetime.combine(now.date(), end, now.tzinfo)
+    return int(end_at.timestamp()) * 1_000_000_000 + end_at.microsecond * 1_000
+
+
+def validate_price_limit_replan_windows(windows: str | None) -> None:
+    if windows is None:
+        return
+    try:
+        if not isinstance(windows, str):
+            raise ValueError("must be a string")
+        parsed = parse_cancel_windows(windows)
+        sessions = parse_cancel_windows(A_SHARE_CANCEL_WINDOWS)
+        if not parsed or any(not any(lower <= start < end <= upper for lower, upper in sessions)
+                             for start, end in parsed):
+            raise ValueError(f"must specify windows within {A_SHARE_CANCEL_WINDOWS}")
+    except ValueError as exc:
+        raise ValueError(f"price_limit_replan_windows: {exc}") from exc
+
+
 class ReplanValidity(Protocol):
     def allows(self, host, trading_date: date, *, starting: bool = False,
                canceling: bool = False) -> bool: ...
@@ -58,6 +84,32 @@ class ExecutionWindowReplanValidity:
 
 
 @dataclass(frozen=True)
+class CancellationWindowReplanValidity:
+    kind: str = "cancellation_window"
+
+    def allows(self, host, trading_date: date, *, starting: bool = False,
+               canceling: bool = False) -> bool:
+        return host._clock_date() == trading_date and host._within_cancel_window()
+
+    def deadline(self, host) -> int | None:
+        return _window_deadline(host, host.config.cancel_windows)
+
+
+@dataclass(frozen=True)
+class PriceLimitWindowReplanValidity:
+    windows: str
+    kind: str = "price_limit_window"
+
+    def allows(self, host, trading_date: date, *, starting: bool = False,
+               canceling: bool = False) -> bool:
+        return (host._clock_date() == trading_date and host.orchestration.in_windows(self.windows)
+                and (not (starting or canceling) or host._within_cancel_window()))
+
+    def deadline(self, host) -> int | None:
+        return _window_deadline(host, self.windows)
+
+
+@dataclass(frozen=True)
 class SessionReplanValidity:
     scheduled_at: datetime
     expires_at: datetime
@@ -71,9 +123,11 @@ class SessionReplanValidity:
 
 
 class PriceLimitReplanTriggerPolicy:
-    def __init__(self, tracker: ReplanTriggerTracker) -> None:
+    def __init__(self, tracker: ReplanTriggerTracker, windows: str | None = None) -> None:
         self.tracker = tracker
-        self.validity = ExecutionWindowReplanValidity()
+        validate_price_limit_replan_windows(windows)
+        self.validity = (ExecutionWindowReplanValidity() if windows is None
+                         else PriceLimitWindowReplanValidity(windows))
 
     def collect(self, host, trading_date: date, event=None) -> tuple[ReplanTrigger, ...]:
         from nautilus_trader.model.identifiers import InstrumentId

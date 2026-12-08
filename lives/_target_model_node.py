@@ -428,6 +428,7 @@ def build_target_model_node(
             trailing_take_profit=params.trailing_take_profit,
             trailing_take_profit_start=params.trailing_take_profit_start,
             auto_replan_enabled=params.auto_replan_enabled,
+            price_limit_replan_windows=params.price_limit_replan_windows,
             scheduled_replan_times=params.scheduled_replan_times,
             task_orchestration_config=params.task_orchestration_config,
             min_listed_days=params.min_listed_days,

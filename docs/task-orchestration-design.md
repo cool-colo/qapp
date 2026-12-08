@@ -134,10 +134,10 @@ trading_orchestration/
 | 任务 | 优先级 | 触发/窗口 | 目标处理 |
 | --- | ---: | --- | --- |
 | `bootstrap` | 1000 | 每次进程启动，普通任务前置门禁 | 加载当日有效正式快照，不恢复旧实例 |
-| `manual_replan` | 500 | 当前手动重规划入口与原有窗口 | 重新规划并归档正式目标 |
+| `manual_replan` | 500 | 手动请求，沿用 `cancel_windows` 和 `exchange_cancel_windows`，在本地撤单窗口结束时到期 | 重新规划并归档正式目标 |
 | `manual_execution` | 500 | 当前手动卖出入口 | 使用人工目标，保留手动触发对交易暂停的授权 |
 | `exposure_correction` | 300 | 09:30–11:30、13:00–14:56，每秒评估 | 先局部单边纠偏，必要时请求正式重规划 |
-| `price_limit_replan` | 200 | 原涨跌停触发策略和有效窗口 | 修复正式目标 |
+| `price_limit_replan` | 200 | 目标未完成且触及涨跌停，窗口由 `price_limit_replan_windows` 指定，省略时使用普通执行窗口，触发时还须允许撤单 | 修复正式目标 |
 | `scheduled_replan` | 200 | 原配置中的定时重规划事件 | 重新规划正式目标 |
 | `daily_planning` | 100 | 原每日目标生成入口 | 复用当日正式目标或生成目标 |
 | `auction_planning` | 100 | 原集合竞价冻结目标事件 | 使用竞价规划快照 |
