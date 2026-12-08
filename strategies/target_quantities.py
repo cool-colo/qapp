@@ -15,9 +15,11 @@ from concurrent.futures import Future as ConcurrentFuture
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from dataclasses import field
+from dataclasses import replace
 from datetime import date
 from datetime import timedelta
 from decimal import Decimal
+from decimal import ROUND_FLOOR
 from typing import Any
 from typing import Callable
 from typing import Mapping
@@ -52,6 +54,9 @@ from strategies.cancellation import A_SHARE_CANCEL_WINDOWS
 from strategies.cancellation import cancel_window_index
 from strategies.cancellation import validate_cancel_config
 from strategies.opening_auction import AuctionReference
+from strategies.opening_auction import AUCTION_PARTICIPATION_BANDS
+from strategies.opening_auction import auction_limit_price
+from strategies.opening_auction import auction_participation_band
 from strategies.opening_auction import auction_time
 from strategies.opening_auction import validate_auction_config
 from strategies.convergence import ConvergenceTrigger
@@ -60,6 +65,7 @@ from strategies.execution_reconciliation import is_reconciliation_fill
 from strategies.execution_reconciliation import is_reconciliation_order
 from strategies.replan_triggers import price_limit_state
 from strategies.order_splitter import LimitOrderQuantityRules
+from strategies.order_splitter import AuctionAllocation
 from strategies.order_splitter import AuctionOrderSplitter
 from strategies.order_splitter import NotionalOrderSplitter
 from strategies.pricing import PriceContext
@@ -392,6 +398,8 @@ class TargetQuantityStrategyConfig(StrategyConfig, kw_only=True, frozen=True):
     auction_submit_cutoff: str = "09:25:00"
     auction_buy_offset_bps: float = 80.0
     auction_sell_offset_bps: float = 50.0
+    auction_participation_bps: tuple[float, ...] = ()
+    auction_depth_quantity_multiplier: int = 100  # Live depth sizes are in lots.
     auction_commission_rate: float = 0.000085
     auction_minimum_fee: float = 5.0
     auction_min_buy_notional: Decimal = Decimal("10000")
@@ -2099,9 +2107,20 @@ class TargetQuantityStrategy(TargetStateOwner, Strategy):
     def _select_opening_auction_reference(
         self, instrument_id: str,
     ) -> tuple[AuctionReference | None, dict[str, Any]]:
-        """Compare exchange timestamps of cached full tick and subscribed depth."""
-        tick = self.market_snapshots.latest_snapshot().get(instrument_id)
+        """Select subscribed indicative depth or the configured fixed-offset reference."""
         book = self._depth_books.get(instrument_id)
+        if self.config.auction_participation_bps:
+            if book is None or len(book.bids) != 1 or book.bids != book.asks:
+                return None, {"auction_depth_reason": "missing_indicative_depth"}
+            price, size = book.bids[0]
+            event = pd.Timestamp(book.ts_event, unit="ns", tz="UTC").tz_convert(self.config.timezone_name)
+            if (event.date() != self._clock_date()
+                    or not auction_time("09:15") <= event.time() < auction_time("09:25")
+                    or not all(math.isfinite(value) and value > 0 for value in (price, size))):
+                return None, {"auction_depth_reason": "invalid_indicative_depth"}
+            shares = Decimal(str(size)) * self.config.auction_depth_quantity_multiplier
+            return AuctionReference(price, book.ts_event, book.ts_init, "order_book_depth", shares), {}
+        tick = self.market_snapshots.latest_snapshot().get(instrument_id)
         whole_price = None if tick is None else tick.last_price
         whole_ts = None if tick is None else tick.ts_event
         depth_prices = [] if book is None else [
@@ -2305,12 +2324,15 @@ class TargetQuantityStrategy(TargetStateOwner, Strategy):
                     if quantity is None or quantity <= 0:
                         break
                     allow_odd_lot = quantity == intent.context.details["sellable_qty"]
-                allocation = self._auction_order_splitter.allocate(
-                    intent.instrument, quantity, Decimal(str(intent.price)), remaining,
-                    allow_odd_lot=allow_odd_lot,
-                    min_order_notional=(self.config.auction_min_buy_notional
-                                        if side == OrderSide.BUY else Decimal("0")),
-                )
+                minimum = self.config.auction_min_buy_notional if side == OrderSide.BUY else Decimal("0")
+                if self.config.auction_participation_bps:
+                    intent, allocation = self._allocate_auction_participation(
+                        intent, quantity, remaining, allow_odd_lot, minimum)
+                else:
+                    allocation = self._auction_order_splitter.allocate(
+                        intent.instrument, quantity, Decimal(str(intent.price)), remaining,
+                        allow_odd_lot=allow_odd_lot, min_order_notional=minimum,
+                    )
                 intent.context.record(
                     auction_budget=self._auction_budget, auction_side_budget_remaining=remaining,
                     auction_side_budget=side_budget,
@@ -2321,6 +2343,7 @@ class TargetQuantityStrategy(TargetStateOwner, Strategy):
                     auction_min_buy_notional=self.config.auction_min_buy_notional,
                     auction_whole_small_target=(submitted_quantity == 0
                                                 and quantity == original.quantity
+                                                and sum(allocation.quantities) == quantity
                                                 and allocation.reason == "whole_target"
                                                 and allocation.notional <= self.config.auction_min_buy_notional),
                 )
@@ -2362,6 +2385,43 @@ class TargetQuantityStrategy(TargetStateOwner, Strategy):
                 self._deferred_buys[instrument_id] = original.context.target_qty
             elif side == OrderSide.BUY:
                 self._deferred_buys.pop(instrument_id, None)
+
+    def _allocate_auction_participation(self, intent: TargetOrderIntent, quantity: Decimal,
+                                        budget: Decimal, allow_odd_lot: bool,
+                                        minimum: Decimal) -> tuple[TargetOrderIntent, AuctionAllocation]:
+        details = intent.context.details
+        virtual_qty = details["reference_virtual_qty"]
+        buy = intent.side == OrderSide.BUY
+        # Higher bands contain every order larger than a valid order in a lower band.
+        # Try each price against the same budget and verify the physical slice size.
+        largest_band = auction_participation_band(quantity, virtual_qty)
+        for band in range(largest_band, -1, -1):
+            offset = self.config.auction_participation_bps[band]
+            raw_price = auction_limit_price(
+                details["reference_price"], float(intent.instrument.price_increment), offset,
+                buy=buy, lower=details["price_limit_down"], upper=details["price_limit_up"],
+            )
+            price = intent.instrument.make_price(raw_price)
+            quoted_price = Decimal(str(price))
+            allocation = self._auction_order_splitter.allocate(
+                intent.instrument, quantity, quoted_price, budget,
+                allow_odd_lot=allow_odd_lot, min_order_notional=minimum,
+            )
+            if (allocation.quantities
+                    and auction_participation_band(allocation.quantities[0], virtual_qty) > band):
+                cap = (virtual_qty * AUCTION_PARTICIPATION_BANDS[band]).to_integral_value(rounding=ROUND_FLOOR)
+                allocation = self._auction_order_splitter.allocate(
+                    intent.instrument, cap, quoted_price, budget, min_order_notional=minimum,
+                )
+                if allocation.quantities and allocation.quantities[0] * quoted_price <= minimum:
+                    continue
+            if allocation.quantities and auction_participation_band(allocation.quantities[0], virtual_qty) == band:
+                intent.context.record(
+                    auction_participation=float(allocation.quantities[0] / virtual_qty),
+                    auction_offset_bps=offset,
+                )
+                return replace(intent, price=price), allocation
+        return intent, AuctionAllocation(reason="no_affordable_participation_order")
 
     def _converge_to_target(
         self,
@@ -3393,15 +3453,19 @@ class TargetQuantityStrategy(TargetStateOwner, Strategy):
                 return None
             offset_bps = (self.config.auction_buy_offset_bps if side == OrderSide.BUY
                           else self.config.auction_sell_offset_bps)
-            offset = max(reference.price * offset_bps / 10000, float(instrument.price_increment))
-            raw = reference.price + offset if side == OrderSide.BUY else reference.price - offset
+            if reference.virtual_qty is not None:
+                offset_bps = self.config.auction_participation_bps[
+                    auction_participation_band(quantity, reference.virtual_qty)]
             up_limit, down_limit = self._price_limits(instrument_id_text)
             if (up_limit is None or down_limit is None
                     or not all(math.isfinite(p) and p > 0 for p in (up_limit, down_limit))
                     or down_limit > up_limit):
                 self.log.warning(f"Auction skipped: missing price limits for {instrument_id_text}")
                 return None
-            raw = min(up_limit, max(down_limit, raw))
+            raw = auction_limit_price(
+                reference.price, float(instrument.price_increment), offset_bps,
+                buy=side == OrderSide.BUY, lower=down_limit, upper=up_limit,
+            )
             if raw <= 0:
                 return None
             context = IntentContext(instrument_id_text, target_qty, current_qty, delta_qty,
@@ -3413,6 +3477,9 @@ class TargetQuantityStrategy(TargetStateOwner, Strategy):
                            reference_ts_event=reference.ts_event, reference_ts_init=reference.ts_init,
                            price_source=reference.source, target_version=self._target_version,
                            prediction_rank=self.auction_session.ranks.get(instrument_id_text))
+            if reference.virtual_qty is not None:
+                context.record(reference_virtual_qty=reference.virtual_qty,
+                               price_limit_down=down_limit, price_limit_up=up_limit)
             pricing_finished = self._execution_timing.point()
             execution_timing.update(
                 pricing_finished_ns=pricing_finished.timestamp_ns,
@@ -3763,6 +3830,7 @@ class TargetQuantityStrategy(TargetStateOwner, Strategy):
             self._auction_references[str(intent.instrument_id)] = AuctionReference(
                 intent.context.details["reference_price"], intent.context.details["reference_ts_event"],
                 intent.context.details["reference_ts_init"], intent.context.details["price_source"],
+                intent.context.details.get("reference_virtual_qty"),
             )
         order = self.order_factory.limit(
             instrument_id=intent.instrument_id,

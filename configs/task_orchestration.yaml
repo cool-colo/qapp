@@ -7,10 +7,11 @@ poll_interval_secs: 0.5
 # Framework-owned cleanup; per-task policies below may skip selected boundaries.
 # No new orders while cleaning; cancel as soon as the cancel window permits.
 cleanup_component: cancel_reconcile
-# Request Nautilus reconciliation during bootstrap and task-transition cleanup.
-# false skips these queries only; terminal orders and a quiet state remain required.
-# Does not disable the node's startup, pre-open or reference-refresh reconciliation.
+# Master switch for reconciliation in framework cleanup, including bootstrap.
 cleanup_reconciliation_enabled: true
+# Opt in to full reconciliation during ordinary task entry, exit, preemption and reentry.
+# Cancellation, terminal-order checks and quiet-state waiting still run when false.
+task_transition_reconciliation_enabled: false
 
 exposure_components:
   assessor: position_ratio

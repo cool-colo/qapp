@@ -121,6 +121,7 @@ class StrategyParams:
     auction_submit_cutoff: str = "09:25:00"
     auction_buy_offset_bps: float = 80.0
     auction_sell_offset_bps: float = 50.0
+    auction_participation_bps: tuple[float, ...] = ()
     auction_commission_rate: float = 0.000085
     auction_minimum_fee: float = 5.0
     auction_min_buy_notional: Decimal = Decimal("10000")
@@ -298,5 +299,10 @@ class StrategyParams:
                 data[name] = _to_decimal(data[name])
         if "excluded_name_prefixes" in data:
             data["excluded_name_prefixes"] = _to_prefix_tuple(data["excluded_name_prefixes"])
+        if "auction_participation_bps" in data:
+            bands = data["auction_participation_bps"]
+            if not isinstance(bands, (list, tuple)):
+                raise ValueError("auction_participation_bps must be a sequence")
+            data["auction_participation_bps"] = tuple(bands)
 
         return cls(**data)

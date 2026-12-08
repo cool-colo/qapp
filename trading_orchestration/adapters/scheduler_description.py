@@ -53,4 +53,5 @@ def describe_scheduler(config: OrchestrationConfig, strategy: StrategySchedule) 
             "tasks": definitions, "exposure": exposure,
             "cleanup_component": config.cleanup_component,
             "cleanup_reconciliation_enabled": config.cleanup_reconciliation_enabled,
+            "task_transition_reconciliation_enabled": config.task_transition_reconciliation_enabled,
             "exposure_components": dict(config.exposure_components)}

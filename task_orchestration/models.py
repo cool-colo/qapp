@@ -72,6 +72,7 @@ class TaskContext:
     run_id: str
     owner_epoch: int
     proposal: Proposal
+    is_bootstrap: bool = False
 
 
 @dataclass(frozen=True)

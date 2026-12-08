@@ -117,8 +117,12 @@ FORMAT JSONEachRow
                 price = float(raw["a1"])
                 if not math.isfinite(price):
                     continue
+                volume = raw["a1_v"]
+                if (volume is None or volume != raw["b1_v"] or not math.isfinite(volume)
+                        or volume <= 0 or int(volume) != volume):
+                    continue
                 result.append(HistoricalTick(symbol, "indicative", event.value,
-                    event.value + self.delay_ns, price, price, 1, 1, float(close), 0))
+                    event.value + self.delay_ns, price, price, int(volume), int(volume), float(close), 0))
             elif (9, 25, 0, 0, 0) <= (event.hour, event.minute, event.second,
                                      event.microsecond, event.nanosecond) <= (9, 25, 5, 0, 0):
                 price, volume = raw["open"], raw["volume"]

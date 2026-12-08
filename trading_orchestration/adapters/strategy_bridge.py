@@ -122,7 +122,8 @@ class StrategyBridge:
         registry.register("executor", "nautilus_exposure", lambda: ExposureExecutor(
             self, validator=component("validator")))
         registry.register("stabilizer", "cancel_reconcile", lambda: NautilusStateStabilizer(
-            self, reconciliation_enabled=self.config.cleanup_reconciliation_enabled))
+            self, reconciliation_enabled=self.config.cleanup_reconciliation_enabled,
+            task_transition_reconciliation_enabled=self.config.task_transition_reconciliation_enabled))
         registry.register("risk_planner", "risk_manager", lambda: RiskManagerGoalPlanner(self))
         registry.register("outcome", "capacity_replan", ExposureOutcomePolicy)
         registry.register("validator", "formal_remainder", ExposureValidator)

@@ -691,6 +691,7 @@ class OpeningAuctionTest(unittest.TestCase):
         ]
         ticks = provider.build_ticks(raw, {"000001.XSHE": "000001.SZ"})
         self.assertEqual([tick.kind for tick in ticks], ["indicative", "auction", "quote"])
+        self.assertEqual((ticks[0].bid_size, ticks[0].ask_size), (180000, 180000))
         self.assertEqual(ticks[1].bid_price, 11.57)
         self.assertEqual(ticks[1].bid_size, 361200)
         self.assertEqual(ticks[1].ask_size, 361200)

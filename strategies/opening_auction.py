@@ -3,7 +3,21 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from datetime import time
+from decimal import Decimal
 from typing import Any
+
+AUCTION_PARTICIPATION_BANDS = (Decimal(".01"), Decimal(".10"), Decimal("1"))
+AUCTION_PARTICIPATION_DEFAULT_BPS = (300.0, 100.0, 70.0, 20.0)
+
+
+def auction_participation_band(quantity: Decimal, virtual_qty: Decimal) -> int:
+    return sum(quantity > virtual_qty * upper for upper in AUCTION_PARTICIPATION_BANDS)
+
+
+def auction_limit_price(reference: float, tick: float, offset_bps: float, *,
+                        buy: bool, lower: float, upper: float) -> float:
+    offset = max(reference * offset_bps / 10000, tick)
+    return min(upper, max(lower, reference + offset if buy else reference - offset))
 
 
 def auction_time(value: str) -> time:
@@ -30,6 +44,9 @@ def validate_auction_config(config: Any) -> None:
             raise ValueError(f"{name} must be finite and non-negative")
     if config.auction_commission_rate >= 1:
         raise ValueError("auction_commission_rate must be less than 1")
+    bands = config.auction_participation_bps
+    if bands and (len(bands) != 4 or any(not math.isfinite(x) or x < 0 for x in bands)):
+        raise ValueError("auction_participation_bps must contain four finite non-negative offsets")
 
 
 @dataclass(frozen=True)
@@ -38,3 +55,4 @@ class AuctionReference:
     ts_event: int | None
     ts_init: int
     source: str = "auction_indicative"
+    virtual_qty: Decimal | None = None

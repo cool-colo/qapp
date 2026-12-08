@@ -89,7 +89,8 @@ class TaskOrchestrator:
             return run.run_id
 
     def _context(self, run: TaskRun) -> TaskContext:
-        return TaskContext(self._now, self._sequence, run.run_id, run.owner_epoch, run.proposal)
+        return TaskContext(self._now, self._sequence, run.run_id, run.owner_epoch, run.proposal,
+                           is_bootstrap=run.task_id == self._bootstrap_id)
 
     def _record(self, run: TaskRun, action: str, reason: str, evidence=None) -> None:
         self._sequence += 1

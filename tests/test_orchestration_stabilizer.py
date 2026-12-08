@@ -13,6 +13,7 @@ from nautilus_trader.model.orders import LimitOrder
 from nautilus_trader.test_kit.providers import TestInstrumentProvider
 from nautilus_trader.test_kit.stubs.events import TestEventStubs as Events
 
+from task_orchestration.components.processes.task_process import BusinessTask
 from task_orchestration.core.orchestrator import TaskOrchestrator
 from task_orchestration.models import Decision, Proposal, RunState, TaskContext, TaskSpec
 from trading_orchestration.components.stabilizers.nautilus_state_stabilizer import NautilusStateStabilizer
@@ -111,6 +112,44 @@ class StabilizerRecoveryTest(unittest.TestCase):
         self.assertFalse([r for r in engine.records if r.action == 'COMPONENT_ERROR'])
         failure = next(r for r in engine.records if r.reason == 'reconciliation_failed')
         self.assertEqual(failure.evidence['error'], 'TimeoutError: transient')
+
+    def test_task_transition_switch_preserves_bootstrap_reconciliation(self):
+        engine = TaskOrchestrator(stabilizer_factory=lambda _scope: NautilusStateStabilizer(
+            self.bridge, task_transition_reconciliation_enabled=False))
+        engine.register(TaskSpec("boot", 0), lambda: BootstrapTask(self.bridge), bootstrap=True)
+        low = BusinessTask()
+        low.advance = Mock(side_effect=[
+            Decision(RunState.WAITING, "refresh_state", requires_stable=True),
+            Decision(RunState.RUNNING),
+        ])
+        high = BusinessTask()
+        high.advance = Mock(return_value=Decision(RunState.SUCCEEDED))
+        engine.register(TaskSpec("low", 1), lambda: low)
+        engine.register(TaskSpec("high", 2), lambda: high)
+
+        engine.start(0)
+        self.assertEqual(len(self.bridge.futures), 1)
+        self.bridge.futures[0].set_result(None)
+        engine.tick(1)
+        engine.tick(2)
+        self.assertEqual(len(self.bridge.futures), 2)
+        self.bridge.futures[1].set_result(None)
+        engine.tick(3)
+        engine.tick(4)
+        self.assertEqual(engine.lifecycle, "ready")
+
+        engine.submit("low", Proposal("low"))
+        engine.tick(5)
+        engine.tick(6)
+        engine.submit("high", Proposal("high"))
+        engine.tick(7)
+
+        completed = [(r.task_id, r.evidence["kind"], r.evidence["reconciliation_enabled"])
+                     for r in engine.records if r.action == "CLEANUP_COMPLETED"]
+        self.assertEqual(completed, [("boot", "entry", True), ("boot", "exit", True),
+                                     ("low", "entry", False), ("low", "reenter", False),
+                                     ("low", "exit", False), ("high", "exit", False)])
+        self.assertEqual(len(self.bridge.futures), 2)
 
     def test_cleanup_failure_keeps_owner_until_successful_retry(self):
         self.bridge.host._execution_state_reconciler.is_configured = False
@@ -400,7 +439,7 @@ class StabilizerRecoveryTest(unittest.TestCase):
         self.assertEqual(self.stabilizer.stabilize(context(instant + 2)).state, RunState.SUCCEEDED)
 
     def test_disabled_reconciliation_keeps_cancel_and_quiet_state_requirements(self):
-        self.stabilizer = NautilusStateStabilizer(self.bridge, reconciliation_enabled=False)
+        self.stabilizer = NautilusStateStabilizer(self.bridge, task_transition_reconciliation_enabled=False)
         self.bridge.host.config.cancel_reconverge_delay_secs = 2
         order = self.bridge.add_order()
         self.exhaust(order)

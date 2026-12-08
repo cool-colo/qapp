@@ -270,9 +270,9 @@ stateDiagram-v2
 
 Nautilus 状态退出 pending cancel 且至少间隔 5 秒时可以重试。每次清理实例中每单累计最多 3 次；成功对账不清零次数。耗尽后不再自动撤该单，保留执行权并在审计上下文标记 `manual_intervention_required`。开启对账时继续观察；订单不变则按 30、60、120、240、300 秒（封顶）退避对账。订单消失或剩余未成交量减少才视为进展，重置观察退避，不重置撤单预算；pending cancel 与拒绝之间的反复切换不算进展。出现新订单使用它自己的预算，不重置原订单。真实终结回报可立即跳过观察退避；开启对账时，订单清空后仍需最终对账与静稳等待。
 
-`configs/task_orchestration.yaml` 的 `cleanup_reconciliation_enabled` 默认 `true`，严格接受 YAML 布尔值。设为 `false` 时，启动、准入、切换、退出等框架清理都不发起对账；仍检查未结束订单、撤单窗口、累计撤单上限与静稳周期。耗尽/超时后显示 `cleanup_reconciliation_disabled`，等待真实终结回报或外部处理，不能直接放行任务。该开关仅控制清理组件，不关闭 Nautilus 节点启动、盘前及参考数据刷新等独立对账。未配置对账服务时使用 `cancellation_requires_reconciliation` 等待。对账不受撤单窗口限制，撤单始终受限。
+`configs/task_orchestration.yaml` 的 `task_transition_reconciliation_enabled` 默认 `false`。设为 `true` 时，普通任务入场、退出、被抢占和重新进入的清理可以发起完整执行状态对账。框架清理总开关 `cleanup_reconciliation_enabled` 默认 `true`，继续控制 bootstrap 清理对账，普通任务切换对账须两个开关均开启。两项都严格接受 YAML 布尔值。节点启动、盘前定时和参考数据刷新各自触发对账。关闭清理对账时，仍检查未结束订单、撤单窗口、累计撤单上限与静稳周期。撤单耗尽或超时后显示 `cleanup_reconciliation_disabled`，等待真实终结回报或外部处理。未配置对账服务时使用 `cancellation_requires_reconciliation` 等待。对账不受撤单窗口限制，撤单始终受限。
 
-每次清理决策记录累计撤单次数、请求/重试时间、待确认及超时订单、连续无进展轮数、对账开关和是否需人工关注；对账等待另记录下次查询时间。调度状态接口同时暴露开关值。以上重试阈值可通过清理组件构造参数设置，所有期限使用回测可复现的逻辑时钟。
+每次清理决策记录累计撤单次数、请求/重试时间、待确认及超时订单、连续无进展轮数、对账开关和是否需人工关注。对账等待另记录下次查询时间。调度状态接口同时暴露两个开关的值。以上重试阈值可通过清理组件构造参数设置，所有期限使用回测可复现的逻辑时钟。
 
 正式规划步骤：
 

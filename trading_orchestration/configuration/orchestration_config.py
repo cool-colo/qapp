@@ -22,6 +22,7 @@ class OrchestrationConfig:
     cleanup_reconciliation_enabled: bool = True
     planning_components: Mapping[str, str] = field(default_factory=dict)
     sell_exposure_tolerance: Decimal = Decimal("0.10")
+    task_transition_reconciliation_enabled: bool = False
 
     @classmethod
     def load(cls, path: str) -> OrchestrationConfig:
@@ -29,7 +30,11 @@ class OrchestrationConfig:
         if not isinstance(path, str) or not path.strip():
             raise ValueError("task_orchestration_config must name a configuration file; orchestration is required")
         raw = yaml.safe_load(Path(path).read_text())
-        if not isinstance(raw, dict) or set(raw) - {"schema_version", "poll_interval_secs", "exposure", "tasks", "exposure_components", "cleanup_component", "cleanup_reconciliation_enabled"}:
+        allowed_fields = {
+            "schema_version", "poll_interval_secs", "exposure", "tasks", "exposure_components",
+            "cleanup_component", "cleanup_reconciliation_enabled", "task_transition_reconciliation_enabled",
+        }
+        if not isinstance(raw, dict) or set(raw) - allowed_fields:
             raise ValueError("invalid orchestration configuration fields")
         if raw.get("schema_version") != 2:
             raise ValueError("orchestration schema_version must be 2; move exposure_components.stabilizer to cleanup_component")
@@ -39,6 +44,9 @@ class OrchestrationConfig:
         cleanup_reconciliation_enabled = raw.get("cleanup_reconciliation_enabled", True)
         if not isinstance(cleanup_reconciliation_enabled, bool):
             raise ValueError("cleanup_reconciliation_enabled must be boolean")
+        task_transition_reconciliation_enabled = raw.get("task_transition_reconciliation_enabled", False)
+        if not isinstance(task_transition_reconciliation_enabled, bool):
+            raise ValueError("task_transition_reconciliation_enabled must be boolean")
         exposure_raw = raw.get("exposure", {})
         if not isinstance(exposure_raw, dict) or set(exposure_raw) - {f.name for f in fields(ExposureConfig)}:
             raise ValueError("invalid exposure configuration fields")
@@ -119,5 +127,6 @@ class OrchestrationConfig:
         components.update(custom)
         return cls(exposure, interval, MappingProxyType(result), cleanup_component, MappingProxyType(components),
                    MappingProxyType(profiles), cleanup_reconciliation_enabled, MappingProxyType(planners),
-                   sell_exposure_tolerance)
+                   sell_exposure_tolerance,
+                   task_transition_reconciliation_enabled=task_transition_reconciliation_enabled)
 

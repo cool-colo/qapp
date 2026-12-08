@@ -881,6 +881,8 @@ def build_engine(
             auction_submit_cutoff=params.auction_submit_cutoff,
             auction_buy_offset_bps=params.auction_buy_offset_bps,
             auction_sell_offset_bps=params.auction_sell_offset_bps,
+            auction_participation_bps=tuple(params.auction_participation_bps),
+            auction_depth_quantity_multiplier=1,  # HistoricalTick depth sizes are in shares.
             auction_commission_rate=params.auction_commission_rate,
             auction_minimum_fee=params.auction_minimum_fee,
             auction_min_buy_notional=params.auction_min_buy_notional,

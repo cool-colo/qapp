@@ -5,6 +5,7 @@ from datetime import date
 from unittest import TestCase
 from unittest.mock import patch
 
+import msgspec
 import pandas as pd
 
 from nautilus_trader.model.data import BookOrder, OrderBookDepth10
@@ -13,6 +14,7 @@ from nautilus_trader.model.identifiers import InstrumentId
 from nautilus_trader.model.objects import Price, Quantity
 
 from lives._target_model_node import LiveTargetModelPredictionsStrategy
+from strategies.opening_auction import auction_participation_band
 from strategies.target_quantities import DepthBookSnapshot
 from tests.test_opening_auction import replay_fixture, timestamp
 from tests.orchestration_helpers import committed_archive, flush_requests
@@ -106,6 +108,38 @@ class AuctionReferenceSelectionTest(TestCase):
 
 
 class AuctionSubmissionReferenceTest(TestCase):
+    def test_participation_band_boundaries(self):
+        for shares, band in ((100, 0), (101, 1), (1000, 1), (1001, 2),
+                             (10000, 2), (10001, 3)):
+            with self.subTest(shares=shares):
+                self.assertEqual(auction_participation_band(Decimal(shares), Decimal(10000)), band)
+
+    def test_participation_quotes_use_the_submitted_slice_and_depth_shares(self):
+        engine, strategy, _, _ = replay_fixture(
+            starting_cash=50000,
+            transform_config=lambda config: msgspec.structs.replace(
+                config, auction_participation_bps=(300, 100, 70, 20),
+                auction_depth_quantity_multiplier=1,
+            ),
+        )
+        try:
+            engine.run(end=pd.Timestamp("2026-07-08 09:24:59", tz="Asia/Shanghai").to_pydatetime())
+            orders = {str(order.client_order_id): order for order in engine.cache.orders()}
+            submitted = [event.extra["intent_context"] for event in strategy.order_events
+                         if event.status == "submitted"]
+            self.assertEqual(len(submitted), 2)
+            for context in submitted:
+                self.assertEqual(context["price_source"], "order_book_depth")
+                self.assertEqual(Decimal(context["reference_virtual_qty"]), Decimal(10000))
+                order = orders[context["order_id"]]
+                participation = float(order.quantity) / 10000
+                self.assertEqual(context["auction_participation"], participation)
+                expected = 300 if participation <= .01 else 100 if participation <= .1 else 70
+                self.assertEqual(context["auction_offset_bps"], expected)
+                self.assertAlmostEqual(float(order.price), context["reference_price"] * (1 + expected / 10000))
+        finally:
+            engine.dispose()
+
     def test_native_replay_depth_reaches_strategy_before_auction_submission(self):
         engine, strategy, _, _ = replay_fixture(starting_cash=50000)
         try:

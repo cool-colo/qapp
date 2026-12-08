@@ -20,16 +20,19 @@ class NautilusStateStabilizer:
     def __init__(self, bridge, *, retry_interval_ns=5_000_000_000,
                  cancel_timeout_ns=30_000_000_000, max_cancel_attempts=3,
                  reconciliation_enabled=True, observation_interval_ns=30_000_000_000,
-                 max_backoff_ns=300_000_000_000):
+                 max_backoff_ns=300_000_000_000, task_transition_reconciliation_enabled=True):
         if any(not isinstance(value, int) or isinstance(value, bool) or value <= 0
                for value in (retry_interval_ns, cancel_timeout_ns, max_cancel_attempts,
                              observation_interval_ns, max_backoff_ns)):
             raise ValueError("cleanup retry limits must be positive integers")
         if not isinstance(reconciliation_enabled, bool):
             raise ValueError("reconciliation_enabled must be boolean")
+        if not isinstance(task_transition_reconciliation_enabled, bool):
+            raise ValueError("task_transition_reconciliation_enabled must be boolean")
         if max_backoff_ns < max(retry_interval_ns, observation_interval_ns):
             raise ValueError("maximum backoff must cover retry and observation intervals")
         self.reconciliation_enabled = reconciliation_enabled
+        self.task_transition_reconciliation_enabled = task_transition_reconciliation_enabled
         self.observation_interval_ns = observation_interval_ns
         self.max_backoff_ns = max_backoff_ns
         self.observation_retry_at = 0
@@ -62,27 +65,34 @@ class NautilusStateStabilizer:
             self.observation_retry_at = 0
         self.previous_quantities = quantities
 
-    def _evidence(self, orders, now_ns):
+    def _reconciliation_enabled(self, context):
+        return self.reconciliation_enabled and (
+            context.is_bootstrap or self.task_transition_reconciliation_enabled
+        )
+
+    def _evidence(self, orders, context):
         active = {str(order.client_order_id) for order in orders}
         pending = sorted(str(order.client_order_id) for order in orders if order.is_pending_cancel)
         return {
-            "reconciliation_enabled": self.reconciliation_enabled,
+            "reconciliation_enabled": self._reconciliation_enabled(context),
             "cancellations": {key: {"attempts": value.attempts,
                                     "requested_at_ns": value.requested_at,
                                     "retry_at_ns": value.next_retry_at}
                               for key, value in sorted(self.cancellations.items())},
             "pending_orders": pending,
-            "timed_out_orders": [key for key in pending
-                                 if self.cancellations[key].requested_at is not None
-                                 and now_ns - self.cancellations[key].requested_at >= self.cancel_timeout_ns],
+            "timed_out_orders": [
+                key for key in pending
+                if self.cancellations[key].requested_at is not None
+                and context.now_ns - self.cancellations[key].requested_at >= self.cancel_timeout_ns
+            ],
             "manual_intervention_required": any(self.cancellations[key].attempts >= self.max_cancel_attempts
                                                 for key in active),
             "unchanged_rounds": self.unchanged_rounds,
         }
 
     def _request_reconciliation(self, context, orders):
-        evidence = self._evidence(orders, context.now_ns)
-        if not self.reconciliation_enabled:
+        evidence = self._evidence(orders, context)
+        if not evidence["reconciliation_enabled"]:
             return Decision(RunState.WAITING, "cleanup_reconciliation_disabled", evidence)
         if not self.bridge.host._execution_state_reconciler.is_configured:
             return Decision(RunState.WAITING, "cancellation_requires_reconciliation", evidence)
@@ -94,7 +104,7 @@ class NautilusStateStabilizer:
 
     def _reconcile(self, context, orders):
         host = self.bridge.host
-        evidence = {**self._evidence(orders, context.now_ns),
+        evidence = {**self._evidence(orders, context),
                     "attempt": self.reconciliation_failures + 1}
         if context.now_ns < self.reconcile_retry_at:
             return Decision(RunState.WAITING, "reconciliation_retry_wait", {
@@ -139,7 +149,7 @@ class NautilusStateStabilizer:
         else:
             self.observation_retry_at = 0
         return Decision(RunState.WAITING, "reconciliation_completed", {
-            **self._evidence(orders, context.now_ns),
+            **self._evidence(orders, context),
             "retry_at_ns": self.observation_retry_at})
 
     def stabilize(self, context):
@@ -167,7 +177,7 @@ class NautilusStateStabilizer:
             if any(context.now_ns - self.cancellations[str(order.client_order_id)].requested_at
                    < self.cancel_timeout_ns for order in pending):
                 return Decision(RunState.WAITING, "awaiting_cancellation_batch",
-                                self._evidence(orders, context.now_ns))
+                                self._evidence(orders, context))
             if self.reconciliation_required:
                 return self._reconcile(context, orders)
             if pending:
@@ -198,7 +208,7 @@ class NautilusStateStabilizer:
             if dispatched:
                 return Decision(RunState.WAITING,
                                 "retrying_cancellations" if retried else "awaiting_terminal_orders", {
-                    **self._evidence(orders, context.now_ns), "retried_orders": sorted(retried)})
+                    **self._evidence(orders, context), "retried_orders": sorted(retried)})
             attempts = [self.cancellations[str(order.client_order_id)] for order in orders]
             exhausted = any(a.attempts >= self.max_cancel_attempts
                             and context.now_ns >= a.next_retry_at for a in attempts)
@@ -208,10 +218,11 @@ class NautilusStateStabilizer:
                 return self._request_reconciliation(context, orders)
             return Decision(RunState.WAITING,
                             "awaiting_terminal_orders" if window_open else "cancellation_window_closed",
-                            self._evidence(orders, context.now_ns))
+                            self._evidence(orders, context))
         # Terminal reports bypass the no-progress observation delay. A final
         # authoritative pass is still required when cleanup reconciliation is on.
-        if self.reconciliation_enabled and host._execution_state_reconciler.is_configured:
+        reconciliation_enabled = self._reconciliation_enabled(context)
+        if reconciliation_enabled and host._execution_state_reconciler.is_configured:
             if not self.reconciled or self.reconciliation_required:
                 self.reconciliation_required = True
                 return self._reconcile(context, orders)
@@ -222,4 +233,4 @@ class NautilusStateStabilizer:
             return Decision(RunState.WAITING, "settling_execution_events")
         return Decision(RunState.SUCCEEDED, "execution_stable",
                         {"execution_revision": self.activity, "owner_epoch": context.owner_epoch,
-                         "reconciliation_enabled": self.reconciliation_enabled})
+                         "reconciliation_enabled": reconciliation_enabled})

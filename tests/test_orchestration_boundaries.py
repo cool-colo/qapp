@@ -317,6 +317,28 @@ class PermissionAndConfigurationTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'cleanup_reconciliation_enabled must be boolean'):
                     OrchestrationConfig.load(str(path))
 
+    def test_task_transition_reconciliation_is_off_unless_enabled_in_yaml(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "tasks.yaml"
+            for setting, expected in (("", False), ("true", True), ("false", False)):
+                content = "schema_version: 2\n"
+                if setting:
+                    content += f"task_transition_reconciliation_enabled: {setting}\n"
+                path.write_text(content)
+                replay, strategy, _, _ = replay_fixture(transform_config=lambda c: config_replace(
+                    c, task_orchestration_config=str(path)))
+                try:
+                    bridge = strategy.orchestration
+                    cleaner = bridge.components.build("stabilizer", "cancel_reconcile")
+                    self.assertTrue(cleaner.reconciliation_enabled)
+                    self.assertIs(cleaner.task_transition_reconciliation_enabled, expected)
+                    self.assertIs(bridge._configuration_view["task_transition_reconciliation_enabled"], expected)
+                finally:
+                    replay.dispose()
+            path.write_text('schema_version: 2\ntask_transition_reconciliation_enabled: "false"\n')
+            with self.assertRaisesRegex(ValueError, "task_transition_reconciliation_enabled must be boolean"):
+                OrchestrationConfig.load(str(path))
+
     def test_framework_phase_enforces_cleanup_and_release_permissions(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "tasks.yaml"
