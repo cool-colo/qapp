@@ -79,5 +79,16 @@ class StrategyParamsBuyMinimumTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Unknown strategy config"):
                 StrategyParams.from_yaml(str(path))
 
+    def test_yaml_auction_participation_bps_rejects_boolean_and_string(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "strategy.yaml"
+            for invalid in ("false", "true", "'20'"):
+                with self.subTest(invalid=invalid):
+                    path.write_text(f"auction_participation_bps: [300, 100, 70, {invalid}]\n")
+                    with self.assertRaisesRegex(ValueError, r"auction_participation_bps\[3\]"):
+                        StrategyParams.from_yaml(str(path))
+            path.write_text("auction_participation_bps: [300, 100, 70, 0]\n")
+            self.assertEqual(StrategyParams.from_yaml(str(path)).auction_participation_bps, (300, 100, 70, 0))
+
 if __name__ == "__main__":
     unittest.main()

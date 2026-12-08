@@ -8,7 +8,7 @@ poll_interval_secs: 0.5
 # No new orders while cleaning; cancel as soon as the cancel window permits.
 cleanup_component: cancel_reconcile
 # Master switch for reconciliation in framework cleanup, including bootstrap.
-cleanup_reconciliation_enabled: true
+cleanup_reconciliation_enabled: false
 # Opt in to full reconciliation during ordinary task entry, exit, preemption and reentry.
 # Cancellation, terminal-order checks and quiet-state waiting still run when false.
 task_transition_reconciliation_enabled: false

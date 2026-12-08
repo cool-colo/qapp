@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import csv
-from datetime import date
+from datetime import date, datetime
 from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
@@ -100,6 +100,20 @@ class TickReplayTimeRangeTest(unittest.TestCase):
         self.assertEqual(len(ticks), 4)
         self.assertEqual({pd.Timestamp(t.ts_init, unit='ns', tz='UTC').tz_convert('Asia/Shanghai').date()
                           for t in ticks}, {DAY, date(2026, 7, 9)})
+
+    def test_csv_accepts_zero_sizes_only_for_price_only_indicative_rows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "ticks.csv"
+            indicative = dict(self.csv_row("2026-07-08T09:24:00+08:00"), kind="indicative",
+                              bid_price=10, ask_price=10, bid_size=0, ask_size=0, open_price=0)
+            load_args = dict(start="2026-07-08", end="2026-07-08", symbols={CODES[0]})
+            self.write_csv(path, [indicative])
+            tick, = HistoricalTickDataProvider().load(str(path), **load_args)
+            self.assertEqual((tick.bid_price, tick.bid_size, tick.ask_size), (10, 0, 0))
+            invalid = dict(self.csv_row("2026-07-08T09:30:00+08:00"), bid_size=0, ask_size=0)
+            self.write_csv(path, [invalid])
+            with self.assertRaisesRegex(ValueError, "invalid quote prices, sizes or timestamps"):
+                HistoricalTickDataProvider().load(str(path), **load_args)
 
     def test_daily_replay_keeps_native_inventory_cash_and_t_plus_one(self):
         window = BacktestTimeRange.parse('2026-07-08', '2026-07-09', daily_window='09:15-10:30')
@@ -308,6 +322,25 @@ class TickReplayTimeRangeTest(unittest.TestCase):
             self.assertEqual(metadata["base.end_date"], "2026-07-08")
             self.assertEqual(metadata["base.start_time"], "2026-07-08T14:30:00+08:00")
             self.assertEqual(metadata["base.end_time_exclusive"], "2026-07-09T00:00:00+08:00")
+
+    def test_persisted_experiment_records_auction_bands_and_fixed_offsets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "strategy.yaml"
+            for bands in ([], [300, 100, 70, 20]):
+                with self.subTest(bands=bands):
+                    self.config(config)
+                    with config.open("a") as handle:
+                        handle.write(f"\nauction_participation_bps: {bands}\n"
+                                     "auction_buy_offset_bps: 81\nauction_sell_offset_bps: 52\n")
+                    args = self.args(config, "--tick-table", "ricequant_stock_tick")
+                    record = runner.create_experiment_record(args, "test", datetime(2026, 7, 8))
+                    params = {p.param_name: p.param_value for p in runner.experiment_params(args, "test")}
+                    self.assertEqual(record.run_config["strategy.auction_participation_bps"], bands)
+                    self.assertEqual(params["strategy.auction_participation_bps"], str(bands))
+                    for side, offset in (("buy", 81), ("sell", 52)):
+                        field = f"strategy.auction_{side}_offset_bps"
+                        self.assertEqual(record.run_config[field], offset)
+                        self.assertEqual(params[field], str(offset))
 
     def test_runner_limits_midday_planning_market_data_and_orders(self):
         with tempfile.TemporaryDirectory() as directory:

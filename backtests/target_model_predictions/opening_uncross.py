@@ -49,12 +49,12 @@ def uncross(
     min_imbalance = 0
     levels = sorted(buys.keys() | sells.keys())
     candidates = set(levels)
-    for lower, upper in zip(levels, levels[1:]):
-        if upper - lower > 1:
-            # Between quoted levels, demand and supply are constant. Keep the
-            # interval boundaries and the tick nearest Shenzhen's tie reference.
-            candidates.update((lower + 1, upper - 1))
-            if exchange == "SZ":
+    if exchange == "SZ":
+        for lower, upper in zip(levels, levels[1:]):
+            if upper - lower > 1:
+                # Between quoted levels, demand and supply are constant. Keep the
+                # interval boundaries and the tick nearest the tie reference.
+                candidates.update((lower + 1, upper - 1))
                 candidates.add(min(upper - 1, max(lower + 1, previous_close)))
     for price in sorted(candidates):
         buy_here, sell_here = buys[price], sells[price]

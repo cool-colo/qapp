@@ -98,6 +98,7 @@ class DepthBookSnapshot:
     observed_ns: int | None = None
     observed_monotonic_ns: int | None = None
     source: str = "depth"
+    indicative_price_without_volume: float | None = None
 
     @property
     def best_bid(self) -> float | None:
@@ -1684,8 +1685,9 @@ class TargetQuantityStrategy(TargetStateOwner, Strategy):
 
     def on_order_book_depth(self, depth: OrderBookDepth10) -> None:
         observed = self._execution_timing.point()
-        bids = self._ladder_levels(depth.bids)
-        asks = self._ladder_levels(depth.asks)
+        bid_orders, ask_orders = depth.bids, depth.asks
+        bids = self._ladder_levels(bid_orders)
+        asks = self._ladder_levels(ask_orders)
         depth_ts_event = int(depth.ts_event)
         if depth_ts_event <= 0:
             raise ValueError(f"Order-book depth ts_event must be positive, got {depth_ts_event}")
@@ -1710,6 +1712,12 @@ class TargetQuantityStrategy(TargetStateOwner, Strategy):
         # Continuous execution uses the ladder and auction execution can select
         # its midpoint. Neither should feed _today_open / _last_close: today's
         # open still comes from real bars or the QMT full-tick snapshot.
+        # A price-only indicative update replaces the ladder without supplying size.
+        indicative_price = None
+        if not bids and not asks and bid_orders and ask_orders:
+            bid, ask = float(bid_orders[0].price), float(ask_orders[0].price)
+            if bid == ask and bid > 0:
+                indicative_price = bid
         self._depth_books[str(depth.instrument_id)] = DepthBookSnapshot(
             bids=tuple(bids),
             asks=tuple(asks),
@@ -1717,6 +1725,7 @@ class TargetQuantityStrategy(TargetStateOwner, Strategy):
             ts_init=int(depth.ts_init),
             observed_ns=observed.timestamp_ns,
             observed_monotonic_ns=observed.monotonic_ns,
+            indicative_price_without_volume=indicative_price,
         )
         self._log_depth_event_probe(depth, depth_ts_event)
         # On the first depth callback of each trading day, converge immediately so
@@ -2127,7 +2136,9 @@ class TargetQuantityStrategy(TargetStateOwner, Strategy):
             price for price in (book.best_bid, book.best_ask)
             if price is not None and math.isfinite(price) and price > 0
         ]
-        depth_price = sum(price / len(depth_prices) for price in depth_prices) if depth_prices else None
+        depth_price = None if book is None else book.indicative_price_without_volume
+        if depth_prices:
+            depth_price = sum(price / len(depth_prices) for price in depth_prices)
         depth_ts = None if book is None else book.ts_event
 
         def valid(price: float | None, ts_event: int | None) -> bool:

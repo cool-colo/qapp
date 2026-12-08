@@ -8,11 +8,14 @@ from datetime import date
 from pathlib import Path
 
 import pandas as pd
+from msgspec.structs import replace as replace_config
 
 from backtests.data_providers.clickhouse import ClickHouseConnectionConfig
 from backtests.data_providers.historical_ticks import HistoricalTick, HistoricalTickDataProvider
 from backtests.data_providers.ricequant_ticks import ClickHouseRicequantTickDataProvider
 from backtests.target_model_predictions.auction_simulation import AuctionReplayFillModel
+from backtests.target_model_predictions.opening_uncross import AuctionOrder, uncross
+from backtests.target_model_predictions.replay_auction_participation import metrics, replay_group
 from market_data import DailyStockData
 from strategies.model_prediction_targets import TargetModelPredictionsStrategy
 from tests.test_opening_auction import replay_fixture, timestamp
@@ -25,6 +28,127 @@ def keep_comparison_clock_running(rows):
 
 
 class AuctionReplayReviewTest(unittest.TestCase):
+    def test_shanghai_filters_submitted_prices_before_calculating_a_midpoint(self):
+        orders = [
+            AuctionOrder((1, index), 0, index, side, price, quantity)
+            for index, (side, price, quantity) in enumerate([
+                ("BUY", 1000, 100), ("BUY", 1003, 200), ("BUY", 1004, 800),
+                ("SELL", 1000, 1000), ("SELL", 1003, 500),
+            ], start=1)
+        ]
+        actual = uncross(orders, "SH", 1002)
+        self.assertEqual((actual.price_ticks, actual.shares), (1000, 1000))
+        self.assertEqual(uncross(orders, "SZ", 1002).price_ticks, 1002)
+        tied = [replace(orders[2], shares=100), replace(orders[3], shares=100)]
+        self.assertEqual(uncross(tied, "SH", 1000).price_ticks, 1002)
+
+    def test_unavailable_volume_keeps_planning_price_and_replaces_the_previous_depth(self):
+        provider = ClickHouseRicequantTickDataProvider(ClickHouseConnectionConfig())
+        base = dict(order_book_id="000001.XSHE", prev_close=10, open=0)
+        inputs = [
+            ("09:23:59", 10, 10000, 10000),
+            ("09:24:00", 10.1, None, 10000),
+            ("09:24:49", 10.2, 10000, 10000),
+            ("09:24:49.500", 10.3, 12000, 11000),
+        ]
+        ticks = provider.build_ticks([
+            dict(base, datetime=f"2026-07-08 {clock}", a1=price, b1=price, a1_v=ask, b1_v=bid)
+            for clock, price, ask, bid in inputs
+        ], {"000001.XSHE": "000001.SZ"})
+        self.assertEqual([(tick.bid_price, tick.bid_size, tick.ask_size) for tick in ticks], [
+            (10, 10000, 10000), (10.1, 0, 0), (10.2, 10000, 10000), (10.3, 0, 0),
+        ])
+
+        for bands in ((), (300, 100, 70, 20)):
+            with self.subTest(bands=bands):
+                engine, strategy, planner, _ = replay_fixture(
+                    starting_cash=50000,
+                    transform_rows=lambda rows: [
+                        row for row in rows if (row.symbol, row.kind) != ("000001.SZ", "indicative")
+                    ] + ticks,
+                    transform_config=lambda cfg: replace_config(
+                        cfg, auction_participation_bps=bands, auction_depth_quantity_multiplier=1),
+                )
+                try:
+                    engine.run(end=timestamp("2026-07-08 09:24:59"))
+                    candidates = {candidate.stock_code: candidate.open_price
+                                  for candidate in planner.requests[0].candidates}
+                    self.assertEqual(candidates["000001.SZ"], 10.1)
+                    orders = {str(order.instrument_id): float(order.price) for order in engine.cache.orders()}
+                    if bands:
+                        self.assertNotIn("000001.SZ.QMT", orders)
+                    else:
+                        self.assertEqual(orders["000001.SZ.QMT"], 10.35)
+                    self.assertIn("000002.SZ.QMT", orders)
+                finally:
+                    engine.dispose()
+
+    def test_replay_keeps_auctions_created_by_our_order(self):
+        def order(index, clock, direction, price, shares):
+            return dict(time_trade=clock, business_seq=index, order_aisle=1, original_order_seq=index,
+                        order_type="A", order_direction=direction, order_price=price, remain_order_volume=shares)
+
+        orders = [
+            order(1, "09:24:00", "B", 9.90, 1000),
+            order(2, "09:24:00", "S", 10.10, 1000),
+            order(3, "09:24:59.100", "B", 10.10, 500),
+        ]
+        tape = [dict(time_trade="09:25:00", trade_channel=1, trade_index=4, trade_price=10.10,
+                     trade_buy_no=3, trade_sell_no=2, trade_volume=500)]
+        snapshot_ns = timestamp("2026-07-08 09:24:58")
+        row = dict(trade_date="2026-07-08", stock_code="600000.SH", client_order_id="our-order",
+                   decision_ns=timestamp("2026-07-08 09:24:59"), snapshot_ns=snapshot_ns, side="买",
+                   order_qty=500, limit_price=10.10, auction_fill_qty=500,
+                   virtual_qty=10000)
+        mean_ms = (9 * 3600 + 24 * 60 + 58) * 1000
+        for reference, expected_fill in ((10.10, 500), (9.95, 0)):
+            with self.subTest(reference=reference):
+                group, details = replay_group(
+                    [dict(row, virtual_price=reference, reference_price=reference)], orders, tape,
+                    (1000, 900, 1100), None, mean_ms, (300, 100, 70, 20),
+                )
+                self.assertIsNone(group["without_own_ticks"])
+                self.assertEqual(group["without_own_volume"], 0)
+                actual = metrics([group], details, "actual")
+                self.assertEqual(actual["shares"], 500)
+                self.assertEqual(actual["symbols_auction_created_vs_without_own"], 1)
+                recorded = metrics([group], details, "recorded")
+                self.assertEqual(recorded["shares"], expected_fill)
+                self.assertEqual(recorded["evaluated_orders"], 1)
+                self.assertEqual(recorded["matched_actual_share_fill_rate"], 1.0)
+                self.assertEqual(recorded["share_fill_rate_delta_pp"], 0.0 if expected_fill else -100.0)
+                self.assertEqual(recorded["symbols_no_open"], int(expected_fill == 0))
+                self.assertIsNone(recorded["mean_abs_impact_bp"])
+                self.assertIsNone(details[0]["snapshot_fill"])
+                self.assertEqual(group["snapshot_unavailable_reason"], "missing_virtual_cross")
+                snapshot = metrics([group], details, "snapshot")
+                self.assertEqual(snapshot["evaluated_orders"], 0)
+                self.assertEqual(snapshot["symbols_no_open"], 0)
+                self.assertIsNone(snapshot["share_fill_rate"])
+                self.assertIsNone(snapshot["matched_actual_share_fill_rate"])
+                self.assertIsNone(snapshot["share_fill_rate_delta_pp"])
+
+    def test_fill_rates_compare_actual_on_each_scenarios_covered_symbol_days(self):
+        groups = [
+            dict(actual_open_ticks=1000, actual_open_volume=500, without_own_ticks=1000,
+                 snapshot_open_ticks=1000, snapshot_open_volume=500),
+            dict(actual_open_ticks=1000, actual_open_volume=500, without_own_ticks=1000,
+                 snapshot_open_ticks=None, snapshot_open_volume=None),
+        ]
+        rows = [
+            dict(submitted_shares=500, actual_fill=500, snapshot_fill=500),
+            dict(submitted_shares=500, actual_fill=0, snapshot_fill=None),
+        ]
+        self.assertEqual(metrics(groups, rows, "actual")["share_fill_rate"], 0.5)
+        snapshot = metrics(groups, rows, "snapshot")
+        self.assertEqual(snapshot["evaluated_symbol_days"], 1)
+        self.assertEqual(snapshot["unavailable_symbol_days"], 1)
+        self.assertEqual(snapshot["evaluated_order_shares"], 500)
+        self.assertEqual(snapshot["share_fill_rate"], 1.0)
+        self.assertEqual(snapshot["matched_actual_shares"], 500)
+        self.assertEqual(snapshot["matched_actual_share_fill_rate"], 1.0)
+        self.assertEqual(snapshot["share_fill_rate_delta_pp"], 0.0)
+
     def test_live_limits_use_nautilus_when_only_prior_day_reference_exists(self):
         engine, strategy, _, _ = replay_fixture(
             strategy_type=TargetModelPredictionsStrategy,

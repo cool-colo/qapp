@@ -45,8 +45,12 @@ def validate_auction_config(config: Any) -> None:
     if config.auction_commission_rate >= 1:
         raise ValueError("auction_commission_rate must be less than 1")
     bands = config.auction_participation_bps
-    if bands and (len(bands) != 4 or any(not math.isfinite(x) or x < 0 for x in bands)):
-        raise ValueError("auction_participation_bps must contain four finite non-negative offsets")
+    if bands and len(bands) != 4:
+        raise ValueError("auction_participation_bps must be empty or contain four offsets")
+    for index, value in enumerate(bands):
+        if (isinstance(value, bool) or not isinstance(value, (int, float, Decimal))
+                or not math.isfinite(value) or value < 0):
+            raise ValueError(f"auction_participation_bps[{index}] must be a finite non-negative number")
 
 
 @dataclass(frozen=True)

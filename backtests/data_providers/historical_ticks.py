@@ -53,7 +53,8 @@ class HistoricalTickDataProvider:
 
     Timestamps must include a timezone. ``auction`` rows contain the final
     uniform price on both sides and final auction volume on both sizes. An
-    indicative quote is information only, never executable liquidity.
+    indicative quote is information only, never executable liquidity. Two zero
+    sizes on an indicative row mean its matched volume is unavailable.
     """
 
     COLUMNS = {
@@ -94,7 +95,8 @@ class HistoricalTickDataProvider:
                     if (not all(math.isfinite(p) and p > 0 for p in prices)
                             or not math.isfinite(tick.open_price) or tick.open_price < 0
                             or tick.bid_price > tick.ask_price
-                            or min(tick.bid_size, tick.ask_size) <= 0
+                            or (min(tick.bid_size, tick.ask_size) <= 0
+                                and not (tick.kind == "indicative" and tick.bid_size == tick.ask_size == 0))
                             or tick.ts_event > tick.ts_init
                             or init.tz_convert(timezone).date() != local.date()):
                         raise ValueError("invalid quote prices, sizes or timestamps")

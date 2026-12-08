@@ -22,6 +22,7 @@ from strategies.opening_auction import auction_limit_price, auction_participatio
 OPEN_MS = (9 * 3600 + 25 * 60) * 1000
 CENT = Decimal(".01")
 BANDS = ("<=1%", "1%-10%", "10%-100%", ">100%")
+REPRICED_ARMS = ("recorded", "snapshot", "avg_snapshot")
 Row = dict[str, Any]
 
 
@@ -201,10 +202,9 @@ def replay_group(rows, order_rows, trade_rows, limits, previous_close, average_m
         if sum(actual.fill_sizes(key)) != row["auction_fill_qty"]:
             raise ValueError("baseline_own_fill_mismatch")
     without_own = uncross([order for key, order in book.items() if key not in own], exchange, close)
-    if without_own.price_ticks is None:
-        raise ValueError("no_cross_without_our_orders")
 
     references = {}
+    unavailable = {}
     details = {}
     for key, row in own.items():
         order = book[key]
@@ -226,63 +226,93 @@ def replay_group(rows, order_rows, trade_rows, limits, previous_close, average_m
         details[key] = detail
         for label in ("snapshot", "avg_snapshot"):
             cutoff = detail[f"{label}_ms"]
-            prefix_book, _ = reconstruct_book(exchange, order_rows, trade_rows, cutoff_ms=cutoff + 1)
-            reference = uncross(list(prefix_book.values()), exchange, close)
-            if not reference.price_ticks or not reference.shares:
-                raise ValueError(f"missing_virtual_cross_{label}")
-            references[key, label] = reference
+            try:
+                prefix_book, _ = reconstruct_book(exchange, order_rows, trade_rows, cutoff_ms=cutoff + 1)
+                reference = uncross(list(prefix_book.values()), exchange, close)
+                if reference.price_ticks is None:
+                    raise ValueError("missing_virtual_cross")
+                references[key, label] = reference
+            except ValueError as exc:
+                unavailable.setdefault(label, str(exc))
         if not detail["logged_virtual_ticks"] or not detail["logged_virtual_shares"]:
-            raise ValueError("missing_recorded_indicative_book")
-        if row["reference_price"] and ticks(row["reference_price"]) != detail["logged_virtual_ticks"]:
-            raise ValueError("recorded_book_does_not_match_reference_price")
-        references[key, "recorded"] = AuctionResult(
-            detail["logged_virtual_ticks"], detail["logged_virtual_shares"], ())
+            unavailable["recorded"] = "missing_recorded_indicative_book"
+        elif row["reference_price"] and ticks(row["reference_price"]) != detail["logged_virtual_ticks"]:
+            unavailable["recorded"] = "recorded_book_does_not_match_reference_price"
+        else:
+            references[key, "recorded"] = AuctionResult(
+                detail["logged_virtual_ticks"], detail["logged_virtual_shares"], ())
 
     group = {
         "date": rows[0]["trade_date"], "symbol": rows[0]["stock_code"], "orders": len(own),
         "actual_open_ticks": tape_price, "actual_open_volume": tape_volume,
-        "without_own_ticks": without_own.price_ticks,
+        "without_own_ticks": without_own.price_ticks, "without_own_volume": without_own.shares,
         "price_limit_source": "accepted_order_bounds" if observed_bounds else "exchange_limits",
     }
-    for label in ("recorded", "snapshot", "avg_snapshot"):
-        candidate_book = book.copy()
+    for label in REPRICED_ARMS:
+        new = None
+        quotes = {}
+        if label not in unavailable:
+            try:
+                quotes = {key: limit_for(book[key], references[key, label], rates, lower, upper, observed_bounds)
+                          for key in own}
+                candidate_book = book | {key: quote[0] for key, quote in quotes.items()}
+                new = uncross(list(candidate_book.values()), exchange, close)
+            except ValueError as exc:
+                unavailable[label] = str(exc)
+        open_price = new.price_ticks if new is not None else None
+        group[f"{label}_open_ticks"] = open_price
+        group[f"{label}_open_volume"] = new.shares if new is not None else None
+        group[f"{label}_unavailable_reason"] = unavailable.get(label)
         for key, detail in details.items():
-            reference = references[key, label]
-            order, band, proportion = limit_for(book[key], reference, rates, lower, upper, observed_bounds)
-            candidate_book[key] = order
+            order, band, proportion = quotes.get(key, (None, None, None))
+            reference = references.get((key, label))
             detail.update({
-                f"{label}_limit_ticks": order.price_ticks, f"{label}_band": BANDS[band],
-                f"{label}_bp": rates[band], f"{label}_participation": proportion,
-                f"{label}_virtual_ticks": reference.price_ticks,
-                f"{label}_virtual_shares": reference.shares,
+                f"{label}_limit_ticks": order.price_ticks if order is not None else None,
+                f"{label}_band": BANDS[band] if band is not None else None,
+                f"{label}_bp": rates[band] if band is not None else None,
+                f"{label}_participation": proportion,
+                f"{label}_virtual_ticks": reference.price_ticks if reference is not None else None,
+                f"{label}_virtual_shares": reference.shares if reference is not None else None,
+                f"{label}_open_ticks": open_price,
+                f"{label}_fill": sum(new.fill_sizes(key)) if new is not None else None,
+                f"{label}_unavailable_reason": unavailable.get(label),
             })
-        new = uncross(list(candidate_book.values()), exchange, close)
-        group[f"{label}_open_ticks"] = new.price_ticks
-        group[f"{label}_open_volume"] = new.shares
-        for key, detail in details.items():
-            detail[f"{label}_open_ticks"] = new.price_ticks
-            detail[f"{label}_fill"] = sum(new.fill_sizes(key))
     return group, list(details.values())
 
 
 def metrics(groups, rows, label):
     new_key = f"{label}_open_ticks"
     fill_key = f"{label}_fill"
+    # Zero volume is a completed replay without a cross. None means the arm was unavailable.
+    available_groups = [row for row in groups if row[f"{label}_open_volume"] is not None]
+    rows = [row for row in rows if row[fill_key] is not None]
     total_qty = sum(row["submitted_shares"] for row in rows)
+    filled_qty = sum(row[fill_key] for row in rows)
+    matched_actual_qty = sum(row["actual_fill"] for row in rows)
     changes = [abs(row[new_key] - row["without_own_ticks"]) / row["without_own_ticks"] * 10000
-               for row in groups if row[new_key] is not None]
+               for row in available_groups if row[new_key] is not None and row["without_own_ticks"] is not None]
     open_changes = [(row[new_key] - row["actual_open_ticks"]) / row["actual_open_ticks"] * 10000
-                    for row in groups if row[new_key] is not None]
+                    for row in available_groups if row[new_key] is not None]
     return {
-        "shares": sum(r[fill_key] for r in rows),
-        "share_fill_rate": sum(r[fill_key] for r in rows) / total_qty if total_qty else None,
+        "evaluated_orders": len(rows),
+        "evaluated_order_shares": total_qty,
+        "evaluated_symbol_days": len(available_groups),
+        "unavailable_symbol_days": len(groups) - len(available_groups),
+        "symbols_with_price_comparison": len(changes),
+        "shares": filled_qty,
+        "share_fill_rate": filled_qty / total_qty if total_qty else None,
+        "matched_actual_shares": matched_actual_qty,
+        "matched_actual_share_fill_rate": matched_actual_qty / total_qty if total_qty else None,
+        "share_fill_rate_delta_pp": (filled_qty - matched_actual_qty) * 100 / total_qty if total_qty else None,
         "any_fill": sum(r[fill_key] > 0 for r in rows),
         "fully_filled": sum(r[fill_key] == r["submitted_shares"] for r in rows),
         "orders_more_fill": sum(r[fill_key] > r["actual_fill"] for r in rows),
         "orders_less_fill": sum(r[fill_key] < r["actual_fill"] for r in rows),
         "symbols_with_impact": sum(bp > 0 for bp in changes),
         "symbols_open_changed_vs_actual": sum(bp != 0 for bp in open_changes),
-        "symbols_no_open": sum(row[new_key] is None for row in groups),
+        "symbols_no_open": sum(row[new_key] is None for row in available_groups),
+        "symbols_auction_created_vs_without_own": sum(
+            row["without_own_ticks"] is None and row[new_key] is not None for row in available_groups),
         "mean_abs_impact_bp": mean(changes) if changes else None,
         "max_abs_impact_bp": max(changes, default=None),
     }
@@ -345,6 +375,9 @@ def main():
         groups.append(group)
         rows.extend(new_rows)
 
+    comparable_rows = [r for r in rows if r["snapshot_fill"] is not None and r["avg_snapshot_fill"] is not None]
+    comparable_groups = [g for g in groups if g["snapshot_open_volume"] is not None
+                         and g["avg_snapshot_open_volume"] is not None]
     result = {
         "timezone": "Asia/Shanghai", "date_range": [min(r["trade_date"] for r in orders),
                                                    max(r["trade_date"] for r in orders)],
@@ -354,13 +387,17 @@ def main():
         "excluded_orders": len(excluded), "exclusion_reasons": Counter(r["reason"] for r in excluded),
         "price_limit_source": Counter(g["price_limit_source"] for g in groups),
         "snapshot_clock_ms": {"min": min(timestamps), "mean": avg, "max": max(timestamps)},
-        "banded_orders": {label: Counter(r[f"{label}_band"] for r in rows)
-                          for label in ("recorded", "snapshot", "avg_snapshot")},
-        "snapshot_l2_exact_px": sum(r["snapshot_virtual_ticks"] == r["logged_virtual_ticks"] for r in rows),
-        "snapshot_l2_exact_qty": sum(r["snapshot_virtual_shares"] == r["logged_virtual_shares"] for r in rows),
-        "different_limit_under_mean": sum(r["snapshot_limit_ticks"] != r["avg_snapshot_limit_ticks"] for r in rows),
-        "different_fill_under_mean": sum(r["snapshot_fill"] != r["avg_snapshot_fill"] for r in rows),
-        "different_open_under_mean": sum(r["snapshot_open_ticks"] != r["avg_snapshot_open_ticks"] for r in groups),
+        "banded_orders": {label: Counter(r[f"{label}_band"] for r in rows if r[f"{label}_band"] is not None)
+                          for label in REPRICED_ARMS},
+        "snapshot_l2_exact_px": sum(r["snapshot_virtual_ticks"] is not None
+                                    and r["snapshot_virtual_ticks"] == r["logged_virtual_ticks"] for r in rows),
+        "snapshot_l2_exact_qty": sum(r["snapshot_virtual_shares"] is not None
+                                     and r["snapshot_virtual_shares"] == r["logged_virtual_shares"] for r in rows),
+        "different_limit_under_mean": sum(r["snapshot_limit_ticks"] != r["avg_snapshot_limit_ticks"]
+                                        for r in comparable_rows),
+        "different_fill_under_mean": sum(r["snapshot_fill"] != r["avg_snapshot_fill"] for r in comparable_rows),
+        "different_open_under_mean": sum(g["snapshot_open_ticks"] != g["avg_snapshot_open_ticks"]
+                                        for g in comparable_groups),
         "input_sha256": {p.name: sha256(p)
                          for p in sorted(args.input.iterdir()) if p.suffix in (".json", ".jsonl")},
         "source_sha256": {p.name: sha256(p) for p in (
@@ -368,7 +405,7 @@ def main():
             Path(__file__).resolve().parents[2] / "strategies" / "opening_auction.py",
         )},
         "arms": {label: metrics(groups, rows, label)
-                 for label in ("actual", "recorded", "snapshot", "avg_snapshot")},
+                 for label in ("actual", *REPRICED_ARMS)},
     }
     args.output.mkdir(parents=True, exist_ok=True)
     write_csv(args.output / "orders.csv", rows)

@@ -120,7 +120,8 @@ FORMAT JSONEachRow
                 volume = raw["a1_v"]
                 if (volume is None or volume != raw["b1_v"] or not math.isfinite(volume)
                         or volume <= 0 or int(volume) != volume):
-                    continue
+                    # Keep the planning price and invalidate the previous auction depth.
+                    volume = 0
                 result.append(HistoricalTick(symbol, "indicative", event.value,
                     event.value + self.delay_ns, price, price, int(volume), int(volume), float(close), 0))
             elif (9, 25, 0, 0, 0) <= (event.hour, event.minute, event.second,
