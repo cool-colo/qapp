@@ -48,16 +48,14 @@ def test_empty_dividend_frame_returns_empty_events():
     [("invalid", 1.0), (float("nan"), 1.0), (float("inf"), 1.0),
      (1782403200000, float("nan")), (1782403200000, float("inf"))],
 )
-def test_invalid_dividend_row_does_not_discard_valid_event(invalid_time, invalid_coefficient):
+def test_invalid_dividend_row_does_not_confirm_event_coverage(invalid_time, invalid_coefficient):
     xtdata = MagicMock()
     xtdata.get_divid_factors.return_value = pd.DataFrame(
         {"time": [invalid_time, 1750867200000], "dr": [invalid_coefficient, 1.019649]},
     )
     source = source_with_xtdata(xtdata)
 
-    assert source.divid_events(["600519.SH"]) == {
-        "600519.SH": [(date(2025, 6, 26), 1.019649)],
-    }
+    assert source.divid_events(["600519.SH"]) == {}
 
 
 def test_dividend_rpc_failure_does_not_discard_other_symbol():

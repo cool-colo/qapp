@@ -579,11 +579,8 @@ class LivePredictionDataLoader:
         """
         Dividend/split ex-events per stock from the broker gateway.
 
-        Infrastructure plumbing (Big QMT ``get_divid_factors``) used to restate a
-        holding's entry cost onto today's post-ex basis for the stop-loss check.
-        Returns ``{stock_code: [(ex_date, per_event_coef), ...]}``; empty on venues
-        without the capability (the strategy then falls back to ClickHouse
-        ``adj_factor``). Delegated to the venue broker source.
+        Returns Big QMT back-adjustment coefficients. A missing key indicates
+        unavailable data, while an empty list confirms no events were returned.
         """
         return self._broker_source.divid_events(stock_codes, end_time)
 

@@ -288,8 +288,7 @@ class QmtBrokerDataSource:
         """
         Dividend/split ex-events per stock. Not available on the QMT proxy path.
 
-        Returns an empty mapping so the strategy falls back to the ClickHouse
-        ``adj_factor`` for cost-basis restatement (identical to backtest behavior).
+        Missing stock keys indicate unavailable event data.
         """
         return {}
 
@@ -517,12 +516,13 @@ class BigQmtBrokerDataSource:
                 _LOGGER.warning("get_divid_factors failed for %s: %s", code, exc)
                 continue
             events: list[tuple[Any, float]] = []
+            valid = True
             for ms_ts, raw_coef in factors.itertuples(index=False, name=None):
                 try:
                     ex_date = pd.Timestamp(int(ms_ts), unit="ms", tz="Asia/Shanghai").date()
                     coef = float(raw_coef)
-                    if not math.isfinite(coef):
-                        raise ValueError("dividend coefficient must be finite")
+                    if not math.isfinite(coef) or coef <= 0:
+                        raise ValueError("dividend coefficient must be finite and positive")
                 except (TypeError, ValueError, OverflowError) as exc:
                     _LOGGER.warning(
                         "get_divid_factors bad ex-date/coef for %s @ %s: %s",
@@ -530,8 +530,11 @@ class BigQmtBrokerDataSource:
                         ms_ts,
                         exc,
                     )
-                    continue
+                    valid = False
+                    break
                 events.append((ex_date, coef))
+            if not valid:
+                continue
             events.sort(key=lambda item: item[0])
             result[code] = events
         return result

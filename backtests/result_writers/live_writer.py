@@ -3,11 +3,13 @@ from __future__ import annotations
 import json
 from datetime import date
 from datetime import datetime
+from datetime import timezone
 from decimal import Decimal
 from typing import Any
 from typing import Iterable
 from typing import Mapping
 from typing import Sequence
+from zoneinfo import ZoneInfo
 
 from backtests.result_writers.live_records import AFTER_TRADING
 from backtests.result_writers.live_records import BEFORE_AUCTION
@@ -25,6 +27,8 @@ from backtests.result_writers.live_records import LiveTradeRecord
 from backtests.result_writers.live_records import LiveWholeMarketSnapshotSummary
 from backtests.result_writers.live_records import SOURCE_LIVE
 from backtests.result_writers.live_records import WHOLE_MARKET
+from strategies.position_cost import CostFill
+from strategies.position_cost import PositionCheckpoint
 
 
 CREATE_TARGET_PLAN_SQL = """
@@ -776,6 +780,110 @@ class LiveSnapshotWriter:
         for table in ("live_trade", "live_trade_realtime"):
             self._execute(f"UPDATE `{table}` SET `strategy_id`=%s WHERE `account_id`=%s "
                           "AND `trader_id`=%s AND `strategy_id` IS NULL", (strategy_id, account_id, trader_id))
+
+    def load_position_cost_history(
+        self, account_id: str, trader_id: str, strategy_id: str, trading_date: date,
+        instrument_ids: list[str], timezone_name: str,
+    ) -> tuple[dict[str, list[PositionCheckpoint]], dict[str, list[CostFill]]]:
+        """Load flat anchors, subsequent position checks and persisted executions."""
+        if not instrument_ids:
+            return {}, {}
+        marks = ", ".join(["%s"] * len(instrument_ids))
+        scoped = (account_id, trader_id)
+        rows = self._query(
+            f"""
+            SELECT s.trade_date, s.snapshot_type, p.instrument_id, p.volume, p.status, p.source
+            FROM live_asset_snapshot s
+            LEFT JOIN live_position_snapshot p
+              ON p.account_id=s.account_id AND p.trader_id=s.trader_id
+             AND p.trade_date=s.trade_date AND p.snapshot_type=s.snapshot_type
+             AND p.instrument_id IN ({marks})
+            WHERE s.account_id=%s AND s.trader_id=%s AND s.status='ok' AND s.source=%s
+              AND ((s.snapshot_type=%s AND s.trade_date<=%s AND TIME(s.write_time)<'09:25:00')
+                OR (s.snapshot_type=%s AND s.trade_date<%s AND TIME(s.write_time)>='15:00:00'))
+              AND (s.market_value=0 OR EXISTS (
+                   SELECT 1 FROM live_position_snapshot v
+                   WHERE v.account_id=s.account_id AND v.trader_id=s.trader_id
+                     AND v.trade_date=s.trade_date AND v.snapshot_type=s.snapshot_type
+                     AND v.status='ok' AND v.source=s.source AND v.volume>0))
+            """,
+            (*instrument_ids, *scoped, SOURCE_LIVE, BEFORE_AUCTION, trading_date,
+             AFTER_TRADING, trading_date),
+        )
+        snapshots: dict[tuple[date, bool], dict[str, int | None]] = {}
+        for day, snapshot_type, iid, volume, status, source in rows:
+            positions = snapshots.setdefault((day, snapshot_type == AFTER_TRADING), {})
+            if iid is not None:
+                positions[iid] = int(volume) if status == "ok" and source == SOURCE_LIVE and volume is not None else None
+        checkpoints: dict[str, list[PositionCheckpoint]] = {}
+        starts = {}
+        for iid in instrument_ids:
+            points = [
+                PositionCheckpoint(day, after_close, positions.get(iid, 0))
+                for (day, after_close), positions in snapshots.items()
+                if positions.get(iid, 0) is not None
+            ]
+            anchor = max((point for point in points if point.quantity == 0), default=None)
+            if anchor is not None:
+                checkpoints[iid] = [point for point in points if point >= anchor]
+                starts[iid] = anchor
+        if not starts:
+            return checkpoints, {}
+
+        marks = ", ".join(["%s"] * len(starts))
+        scope = (*scoped, min(point.trade_date for point in starts.values()), trading_date, *starts)
+        audit_rows = self._query(
+            f"""
+            SELECT trade_date, instrument_id, trade_id, MAX(reconciliation=FALSE),
+                   MIN(CASE WHEN reconciliation=FALSE AND broker_time_kind='trade_time'
+                            THEN broker_event_ns END)
+            FROM live_order_event
+            WHERE account_id=%s AND trader_id=%s AND trade_date BETWEEN %s AND %s
+              AND instrument_id IN ({marks}) AND event_type='OrderFilled' AND trade_id IS NOT NULL
+            GROUP BY trade_date, instrument_id, trade_id
+            """,
+            scope,
+        )
+        audit = {(day, iid, str(tid)): (actual, ts) for day, iid, tid, actual, ts in audit_rows}
+        trades: dict[tuple[date, str, str], CostFill] = {}
+        local_timezone = ZoneInfo(timezone_name)
+        epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+        for table in ("live_trade", "live_trade_realtime"):
+            trade_rows = self._query(
+                f"""
+                SELECT trade_date, instrument_id, trade_id, side, quantity, price, trade_time
+                FROM `{table}`
+                WHERE account_id=%s AND trader_id=%s AND trade_date BETWEEN %s AND %s
+                  AND instrument_id IN ({marks}) AND strategy_id=%s
+                """,
+                (*scope, strategy_id),
+            )
+            for day, iid, trade_id, side, quantity, price, trade_time in trade_rows:
+                if (day, False) < (starts[iid].trade_date, starts[iid].after_close):
+                    continue
+                key = day, iid, str(trade_id)
+                actual, timestamp_ns = audit.get(key, (True, None))
+                if table == "live_trade_realtime" and not actual:
+                    continue
+                if timestamp_ns is None and trade_time is not None:
+                    delta = trade_time.replace(tzinfo=local_timezone) - epoch
+                    timestamp_ns = ((delta.days * 86400 + delta.seconds) * 10**9
+                                    + delta.microseconds * 1000)
+                fill = CostFill(day, str(trade_id), timestamp_ns, side,
+                                None if quantity is None else Decimal(quantity),
+                                None if price is None else Decimal(price))
+                existing = trades.get(key)
+                if existing is None:
+                    trades[key] = fill
+                elif (existing.side, existing.quantity, existing.price) != (fill.side, fill.quantity, fill.price):
+                    # A duplicate with conflicting economics makes the replay unverifiable.
+                    trades[key] = CostFill(day, str(trade_id), timestamp_ns, None, None, None)
+                elif existing.timestamp_ns is None:
+                    trades[key] = fill
+        fills: dict[str, list[CostFill]] = {}
+        for (_, iid, _), fill in trades.items():
+            fills.setdefault(iid, []).append(fill)
+        return checkpoints, fills
 
     @property
     def _target_table_sql(self) -> str:

@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import dataclasses
 import math
+from collections.abc import Iterable
 from datetime import date
 from datetime import timedelta
+from decimal import Decimal
 from typing import Any
 from typing import Callable
 
@@ -12,9 +14,11 @@ import pandas as pd
 from nautilus_trader.common.enums import LogColor
 from nautilus_trader.model.data import Bar
 from nautilus_trader.model.data import BarType
+from nautilus_trader.model.events import OrderFilled
 from nautilus_trader.model.events import PositionClosed
 from nautilus_trader.model.identifiers import InstrumentId
 from nautilus_trader.model.enums import MarketStatusAction
+from nautilus_trader.model.enums import OrderSide
 
 from market_data import DailyStockData
 from market_data import index_daily_stock_data
@@ -33,6 +37,12 @@ from strategies.model_target_planners import TargetInfo
 from strategies.model_target_planners import build_model_target_planner
 from strategies.model_target_planners import normalize_stock_code
 from strategies.model_target_planners.base import ForcedExit
+from strategies.execution_reconciliation import is_reconciliation_fill
+from strategies.position_cost import CostFill
+from strategies.position_cost import PositionCheckpoint
+from strategies.position_cost import PositionCost
+from strategies.position_cost import adjust_position_cost
+from strategies.position_cost import prepare_position_cost
 from strategies.replan_triggers import ReplanTriggerTracker, price_limit_state
 from strategies.replan_triggers import PRICE_COMPARISON_TOLERANCE
 from strategies.replan_triggers import (
@@ -132,15 +142,18 @@ class TargetModelPredictionsStrategy(OrchestratedStrategyMixin, TargetQuantitySt
         self._limit_history_warnings: set[tuple[date, str, str]] = set()
         self._open_gap_warnings: set[tuple[date, str]] = set()
         self._active_positions = normalize_initial_active_positions(config.initial_active_positions)
+        self._position_costs: dict[str, PositionCost] = {}
+        self._position_cost_decisions: dict[str, dict[str, Any]] = {}
+        self._position_cost_warnings: set[tuple[date, str, str]] = set()
+        self._backtest_position_checkpoints: dict[str, dict[date, PositionCheckpoint]] = {}
         self._processed_dates: set[date] = set()
         self._target_planner = build_model_target_planner(config, self.log)
         self._recent_target_loader: Callable[[date, date, list[str]], dict[str, date]] | None = None
-        self._position_span_start_loader: Callable[[date, date, list[str]], dict[str, date]] | None = None
+        self._position_cost_loader: Callable[
+            [date, list[str]], tuple[dict[str, list[PositionCheckpoint]], dict[str, list[CostFill]]],
+        ] | None = None
         self._divid_events_loader: Callable[[list[str]], dict[str, list[tuple[date, float]]]] | None = None
         self._target_alert_reporter: Callable[[str, str, dict[str, Any]], bool | None] | None = None
-        self._span_close_coverage_warnings: set[tuple[date, str]] = set()
-        self._entry_cost_adjust_warnings: set[tuple[date, str]] = set()
-        self._stop_cost_adjust_warnings: set[tuple[date, str]] = set()
         self.signal_events: list[ModelPredictionSignalEvent] = []
         self._auto_replan_enabled = config.auto_replan_enabled
         self._replan_triggers = ReplanTriggerTracker()
@@ -211,38 +224,20 @@ class TargetModelPredictionsStrategy(OrchestratedStrategyMixin, TargetQuantitySt
         """
         self._recent_target_loader = loader
 
-    def configure_position_span_start_loader(
+    def configure_position_cost_loader(
         self,
-        loader: Callable[[date, date, list[str]], dict[str, date]] | None,
+        loader: Callable[
+            [date, list[str]], tuple[dict[str, list[PositionCheckpoint]], dict[str, list[CostFill]]],
+        ],
     ) -> None:
-        """
-        Inject a loader for the start date of each held stock's current holding span.
-
-        Signature: ``loader(trading_date, cutoff_trade_date, stock_codes) ->
-        {stock_code: span_start_date}``. Live wiring queries ``live_position_snapshot``
-        for the most recent flat-to-held transition within
-        ``[cutoff_trade_date, trading_date]``, preferring pre-auction holdings
-        over pre-trading holdings on each date.
-        Backtests leave this unset and fall back to each position's entry date. The span
-        bounds the highest-close computation that seeds the trailing high-water mark.
-        """
-        self._position_span_start_loader = loader
+        """Supply confirmed live position checkpoints and persisted executions."""
+        self._position_cost_loader = loader
 
     def configure_divid_events_loader(
         self,
         loader: Callable[[list[str]], dict[str, list[tuple[date, float]]]] | None,
     ) -> None:
-        """
-        Inject a loader for per-stock dividend/split ex-events.
-
-        Signature: ``loader(stock_codes) -> {stock_code: [(ex_date, coef), ...]}``, where
-        ``coef`` is the per-event back-adjustment coefficient (复权系数). Live wiring
-        queries the QMT ``get_divid_factors`` adapter after the daily full-tick snapshot.
-        The strategy filters events to each position's ``(entry_date, trading_date]``
-        window and takes their product to restate the entry cost onto today's basis for
-        the stop-loss check. Backtests leave this unset and derive the same ratio from
-        ClickHouse ``adj_factor`` in ``_daily_stock_data``.
-        """
+        """Supply Big QMT back-adjustment coefficients. Missing keys mean unknown."""
         self._divid_events_loader = loader
 
     def configure_target_alert_reporter(
@@ -415,51 +410,133 @@ class TargetModelPredictionsStrategy(OrchestratedStrategyMixin, TargetQuantitySt
     def _resolve_signal_date(self, trading_date: date) -> date | None:
         return previous_trading_date(self._trading_dates, trading_date)
 
-    def _seed_active_positions_from_portfolio(self, trading_date: date) -> None:
-        try:
-            open_positions = self.cache.positions_open()
-        except Exception:
-            open_positions = []
-        for position in open_positions:
+    def _refresh_position_costs(self, trading_date: date) -> None:
+        held = self._held_quantities()
+        loader = self._position_cost_loader
+        self._position_costs = {}
+        self._position_cost_decisions = {}
+        if not held:
+            self._active_positions.clear()
+            return
+
+        history_error = False
+        checkpoints = {}
+        fills = {}
+        if loader is None:
+            fills = self._backtest_cost_fills(trading_date, held.keys())
+            checkpoints = {
+                iid: [point for day, point in self._backtest_position_checkpoints.get(iid, {}).items()
+                      if day < trading_date]
+                for iid in held
+            }
+        else:
             try:
-                if not position.is_long:
-                    continue
-                instrument_id = position.instrument_id
-            except Exception:
-                continue
-            instrument_id_text = str(instrument_id)
-            if instrument_id_text in self._active_positions:
-                continue
-            if self._current_quantity(instrument_id) <= 0:
-                continue
-            close_price = self._last_close.get(instrument_id_text)
-            try:
-                avg_px_open = float(position.avg_px_open)
-            except Exception:
-                avg_px_open = 0.0
-            entry_price = avg_px_open if avg_px_open > 0 else close_price
-            if entry_price is None or entry_price <= 0:
-                continue
-            stock_code = self._stock_code_for_instrument(instrument_id_text)
-            signal_state = self._latest_signal_state(stock_code, trading_date)
-            # Floor only; the authoritative high-water mark is the highest back-adjusted
-            # close over the holding span, injected each cycle by
-            # _raise_high_price_to_span_peak (which never lowers this value). Put the
-            # floor on the adjusted basis too so max(existing, span_peak) never mixes
-            # bases; fall back to the raw entry price when the entry-date factor is
-            # unavailable.
-            entry_row = self._daily_stock_data.get((stock_code, trading_date))
-            if entry_row is not None and entry_row.adj_factor is not None and entry_row.adj_factor > 0:
-                high_price_floor = float(entry_price) * float(entry_row.adj_factor)
+                checkpoints, fills = loader(trading_date, list(held))
+            except Exception as exc:
+                self.log.warning(f"Could not load persisted position cost history: {exc}")
+                history_error = True
+
+        weighted_buys = {}
+        codes = {iid: self._stock_code_for_instrument(iid) for iid in held}
+        for iid, quantity in held.items():
+            if history_error:
+                cost = PositionCost(unavailable="trade_history_unavailable")
+                buys = []
             else:
-                high_price_floor = float(entry_price)
-            self._active_positions[instrument_id_text] = {
-                "entry_date": trading_date,
-                "entry_price": entry_price,
-                "high_price": high_price_floor,
+                cost, buys = prepare_position_cost(
+                    fills.get(iid, []), checkpoints.get(iid, []), quantity, trading_date,
+                    initially_flat=loader is None,
+                )
+            self._position_costs[iid] = cost
+            weighted_buys[iid] = buys
+
+        events_by_stock = {}
+        event_loader = self._divid_events_loader
+        if loader is not None and event_loader is not None:
+            stocks = sorted({
+                codes[iid] for iid, cost in self._position_costs.items()
+                if cost.unavailable is None and cost.entry_date is not None
+                and cost.entry_date < trading_date
+            })
+            if stocks:
+                try:
+                    events_by_stock = event_loader(stocks)
+                except Exception as exc:
+                    self.log.warning(f"Could not load current dividend events: {exc}")
+
+        active_positions = {}
+        for iid, cost in self._position_costs.items():
+            stock_code = codes[iid]
+            adjust_position_cost(
+                cost, weighted_buys[iid], stock_code, trading_date, self._trading_dates, self._daily_stock_data,
+                live=loader is not None, today_events=events_by_stock.get(stock_code),
+            )
+            signal_state = self._latest_signal_state(stock_code, trading_date)
+            active_positions[iid] = {
+                "entry_date": cost.entry_date,
                 "last_signal_date": signal_state.get("last_signal_date", trading_date),
                 "score": signal_state.get("score", 0.0),
             }
+            factor_today = cost.factors.get(trading_date)
+            average_today = (cost.adjusted_average / factor_today
+                             if cost.adjusted_average is not None and factor_today is not None else None)
+            self._position_cost_decisions[iid] = {
+                "entry_date": cost.entry_date,
+                "replayed_quantity": cost.replayed_quantity,
+                "held_quantity": held[iid],
+                "position_quantity_mismatch": cost.position_quantity_mismatch,
+                "snapshot_quantity_mismatches": cost.snapshot_quantity_mismatches,
+                "entry_price": cost.average if cost.unavailable is None else None,
+                "adjusted_average": cost.adjusted_average,
+                "average_on_current_basis": average_today,
+                "unavailable": cost.unavailable,
+                "adjustment_unavailable": cost.adjustment_unavailable,
+            }
+            reason = cost.unavailable or cost.adjustment_unavailable
+            if reason is not None:
+                self._warn_position_cost(trading_date, iid, reason)
+        self._active_positions = active_positions
+
+    def _backtest_cost_fills(
+        self, trading_date: date, held_instruments: Iterable[str],
+    ) -> dict[str, list[CostFill]]:
+        fills: dict[str, list[CostFill]] = {}
+        for iid in held_instruments:
+            unique = {}
+            for order in self.cache.orders(instrument_id=InstrumentId.from_str(iid), strategy_id=self.id):
+                for event in order.events:
+                    if not isinstance(event, OrderFilled) or is_reconciliation_fill(event, order):
+                        continue
+                    day = self._event_trading_date(event.ts_event)
+                    if day is None or day > trading_date:
+                        continue
+                    trade_id = str(event.trade_id)
+                    fill = CostFill(day, trade_id, event.ts_event,
+                                    "buy" if event.order_side == OrderSide.BUY else "sell",
+                                    event.last_qty.as_decimal(), event.last_px.as_decimal())
+                    unique[day, trade_id] = fill
+            fills[iid] = list(unique.values())
+        return fills
+
+    def _warn_position_cost(self, trading_date: date, instrument_id: str, reason: str) -> None:
+        key = trading_date, instrument_id, reason
+        if key not in self._position_cost_warnings:
+            self._position_cost_warnings.add(key)
+            self.log.warning(f"Position cost unavailable: date={trading_date} "
+                             f"instrument_id={instrument_id} reason={reason}")
+
+    def on_order_filled(self, event: OrderFilled) -> None:
+        if self._position_cost_loader is None and isinstance(event, OrderFilled):
+            day = self._event_trading_date(event.ts_event)
+            if day is not None:
+                quantity = sum(
+                    position.signed_qty
+                    for position in self.cache.positions_open(instrument_id=event.instrument_id)
+                )
+                self._backtest_position_checkpoints.setdefault(str(event.instrument_id), {})[day] = (
+                    PositionCheckpoint(day, True, int(quantity))
+                )
+        super().on_order_filled(event)
 
     def on_position_closed(self, event: PositionClosed) -> None:
         super().on_position_closed(event)
@@ -487,89 +564,94 @@ class TargetModelPredictionsStrategy(OrchestratedStrategyMixin, TargetQuantitySt
         signal_date: date | None,
         instrument_id: str,
         exit_rank: int,
-        span_start_date: date | None = None,
         *,
         planning_context: ModelTargetPlanningContext | None = None,
     ) -> str | None:
-        """
-        Decide whether a currently-held position must be **excluded** from the
-        risk-manager ``current_holdings`` so the optimizer unwinds it.
-
-        Two exclusion families, both unchanged in intent from the old exit logic:
-
-        * **untradable** — the stock is suspended or ST today (can't be traded, so it
-          is not offered as current state).
-        * **local hard-exit** — stop-loss or trailing-take-profit fires against the
-          entry/high-water state tracked in ``_active_positions``.
-
-        Updates the position's trailing state as a side effect (the daily high-water
-        mark must advance even on days the position is kept) and records a sell
-        ``signal_event`` when it excludes. Returns the exclusion reason, or ``None`` to
-        keep the holding.
-        """
+        """Evaluate local exit rules against verified fill costs and planning prices."""
         state = self._active_positions.get(instrument_id, {})
+        cost = self._position_costs.get(instrument_id)
+        stock_code = self._stock_code_for_instrument(instrument_id)
         exit_price, price_source = self._exit_price_with_source(instrument_id, planning_context=planning_context)
+        previous = previous_trading_date(self._trading_dates, trading_date)
+        price_day = trading_date
         if price_source == "prev_close":
             self._log_missing_exit_open_price(
-                trading_date=trading_date,
-                instrument_id=instrument_id,
-                stock_code=self._stock_code_for_instrument(instrument_id),
-                fallback_price=exit_price,
+                trading_date=trading_date, instrument_id=instrument_id,
+                stock_code=stock_code, fallback_price=exit_price,
             )
-        stock_code = self._stock_code_for_instrument(instrument_id)
-        cost_price = float(state.get("entry_price") or exit_price or 0.0)
-        # Authoritative entry date for the dividend-adjustment logic: the holding
-        # span-start date (real flat->held transition from live_position_snapshot).
-        # NOT state["entry_date"] — the latter is set to `trading_date` at seed time
-        # (restart-safe seeding has no memory of the true open date), so in live it
-        # reads as today for every held position. None => no adjustment (ratio 1.0).
-        entry_date = span_start_date
-        # Trailing take-profit runs entirely on the back-adjusted basis: the peak
-        # (over [span_start, T-2]) and the T-1 comparison close are both adjusted, so
-        # the activation gate must compare against an adjusted entry cost too.
-        trailing_price = self._prev_trading_close(stock_code, trading_date)
-        if span_start_date == trading_date:
-            trailing_price = None
-        elif planning_context is not None:
-            # Change only the comparison price. The historical close high-water
-            # mark is never ratcheted by intraday observations.
-            factor = self._current_adjustment_factor(stock_code, trading_date)
-            trailing_price = (exit_price * factor if exit_price is not None and factor is not None
-                              else None)
-        adjusted_cost = self._adjusted_entry_cost(
-            entry_date, stock_code, trading_date, cost_price,
-        )
-        trailing = self._update_trailing_state(state, trailing_price, adjusted_cost)
+            # The tick's last_close can be today's ex-rights reference. Use the
+            # historical raw close when comparing on the previous session's basis.
+            row = self._daily_stock_data.get((stock_code, previous))
+            exit_price = None if row is None else row.close
+            price_day = previous
+
+        comparable_price = (Decimal(str(exit_price))
+                            if exit_price is not None and math.isfinite(exit_price) and exit_price > 0 else None)
+        raw_cost = cost.average if cost is not None and cost.unavailable is None else None
+        adjusted_average = None if cost is None else cost.adjusted_average
+        factor = None if cost is None else cost.factors.get(price_day)
+        threshold = Decimal(1) - Decimal(str(self.config.stop_loss))
+        stop_price = adjusted_average * threshold / factor if adjusted_average is not None and factor else None
+        stop_triggered = (comparable_price is not None and stop_price is not None
+                          and comparable_price <= stop_price)
+        raw_triggered = (comparable_price is not None and raw_cost is not None
+                         and comparable_price <= raw_cost * threshold)
+
+        trailing_price = None
+        if cost is not None and cost.entry_date != trading_date:
+            if planning_context is not None:
+                if comparable_price is not None and factor is not None:
+                    trailing_price = comparable_price * factor
+            elif previous in cost.factors:
+                row = self._daily_stock_data.get((stock_code, previous))
+                if row is not None and row.close is not None and row.close > 0:
+                    trailing_price = Decimal(str(row.close)) * cost.factors[previous]
+        peak = None if cost is None else cost.peak
+        trailing_stop = None
+        activation = Decimal(1) + Decimal(str(max(0.0, self.config.trailing_take_profit_start)))
+        if (peak is not None and adjusted_average is not None and self.config.trailing_take_profit > 0
+                and peak >= adjusted_average * activation):
+            trailing_stop = peak * (Decimal(1) - Decimal(str(self.config.trailing_take_profit)))
+        trailing_triggered = (trailing_price is not None and trailing_stop is not None
+                              and trailing_price <= trailing_stop)
+
+        decision = {
+            "open_price": exit_price,
+            "price_source": price_source,
+            "price_date": price_day,
+            "entry_price": raw_cost,
+            "adjusted_average": adjusted_average,
+            "stop_loss_price": stop_price,
+            "comparison_unavailable": (
+                "comparison_price_unavailable" if comparable_price is None else
+                "comparison_basis_unavailable" if adjusted_average is not None and factor is None else None
+            ),
+            "stop_triggered_adjusted": (
+                stop_triggered if stop_price is not None and comparable_price is not None else None
+            ),
+            "stop_triggered_raw": raw_triggered if raw_cost is not None and comparable_price is not None else None,
+            "trailing_price": trailing_price,
+            "high_price": peak,
+            "trailing_stop_price": trailing_stop,
+            "trailing_basis": "adjusted",
+        }
+        if cost is not None:
+            self._position_cost_decisions[instrument_id].update(decision)
+        if stop_price is not None and raw_cost is not None and comparable_price is not None:
+            raw_stop = raw_cost * threshold
+            if raw_stop != stop_price:
+                message = (
+                    f"[stop-loss comparison] date={trading_date} stock_code={stock_code} "
+                    f"price={comparable_price} source={price_source} raw_stop={raw_stop:.6f} "
+                    f"adjusted_stop={stop_price:.6f} applied(adjusted)={stop_triggered} "
+                    f"shadow(raw)={raw_triggered}"
+                )
+                if stop_triggered != raw_triggered:
+                    self.log.warning(message)
+                else:
+                    self.log.info(message)
+
         untradable = self._untradable_reason(stock_code, trading_date)
-        # Stop-loss: APPLIED decision is still the original raw-cost comparison
-        # (today's open vs raw entry cost). The dividend/split-adjusted variant below
-        # is computed for SHADOW logging only (not applied) so it can be validated
-        # against the running log before switching over.
-        stop_triggered = (
-            exit_price is not None
-            and cost_price > 0
-            and exit_price <= cost_price * (1.0 - self.config.stop_loss)
-        )
-        # Shadow: restate the entry cost onto today's post-ex basis. No ex-event in
-        # (entry_date, today] => ratio 1.0 => identical to the raw decision.
-        stop_cost_ratio = self._stop_cost_ratio(entry_date, stock_code, trading_date)
-        cost_today = cost_price * stop_cost_ratio
-        stop_triggered_adjusted = (
-            exit_price is not None
-            and cost_today > 0
-            and exit_price <= cost_today * (1.0 - self.config.stop_loss)
-        )
-        self._log_stop_loss_shadow(
-            stock_code=stock_code,
-            trading_date=trading_date,
-            exit_price=exit_price,
-            cost_price=cost_price,
-            cost_today=cost_today,
-            stop_cost_ratio=stop_cost_ratio,
-            stop_triggered=stop_triggered,
-            stop_triggered_adjusted=stop_triggered_adjusted,
-        )
-        trailing_triggered = bool(trailing["triggered"])
         if untradable:
             signal_name = untradable
         elif stop_triggered:
@@ -579,77 +661,13 @@ class TargetModelPredictionsStrategy(OrchestratedStrategyMixin, TargetQuantitySt
         else:
             return None
         self._record_signal(
-            signal_date=signal_date or trading_date,
-            instrument_id=instrument_id,
-            stock_code=stock_code,
-            signal_name=signal_name,
-            score=state.get("score"),
-            rank=exit_rank,
-            side="sell",
-            extra={
-                "open_price": exit_price,
-                "price_source": price_source,
-                "entry_price": cost_price,
-                "trailing_price": trailing_price,
-                "high_price": trailing["high_price"],
-                "trailing_stop_price": trailing["stop_price"],
-                # open_price / entry_price are raw; trailing_price / high_price /
-                # trailing_stop_price are back-adjusted (close * adj_factor). The
-                # APPLIED stop-loss compares raw open against raw entry_price.
-                # stop_cost_ratio / stop_cost_today / stop_triggered_adjusted are the
-                # SHADOW dividend-adjusted variant (not applied), recorded for
-                # validation before switching over.
-                "trailing_basis": "adjusted",
-                "stop_cost_ratio": stop_cost_ratio,
-                "stop_cost_today": cost_today,
-                "stop_triggered_adjusted": stop_triggered_adjusted,
-            },
+            signal_date=signal_date or trading_date, instrument_id=instrument_id,
+            stock_code=stock_code, signal_name=signal_name, score=state.get("score"),
+            rank=exit_rank, side="sell",
+            extra={key: float(value) if isinstance(value, Decimal) else planning_json(value)
+                   for key, value in decision.items()},
         )
         return signal_name
-
-    def _log_stop_loss_shadow(
-        self,
-        *,
-        stock_code: str,
-        trading_date: date,
-        exit_price: float | None,
-        cost_price: float,
-        cost_today: float,
-        stop_cost_ratio: float,
-        stop_triggered: bool,
-        stop_triggered_adjusted: bool,
-    ) -> None:
-        """
-        Shadow-log the dividend-adjusted stop-loss variant WITHOUT applying it.
-
-        The applied stop-loss still uses the raw entry cost. This records what the
-        adjusted-cost variant (cost_today = entry_price * factor_entry/factor_today)
-        would have decided, so it can be validated against the running log before the
-        adjusted logic is switched on. Divergence between the two decisions is logged
-        at WARNING so it is easy to grep; a non-trivial ratio with matching decisions
-        is logged at INFO.
-        """
-        if self.log is None:
-            return
-        threshold = 1.0 - self.config.stop_loss
-        diverged = stop_triggered != stop_triggered_adjusted
-        # Only worth logging when a corporate action actually shifts the basis, or the
-        # two decisions disagree.
-        if not diverged and abs(stop_cost_ratio - 1.0) < 1e-9:
-            return
-        message = (
-            "[stop-loss shadow] "
-            f"date={trading_date} stock_code={stock_code} "
-            f"open={exit_price} entry_raw={cost_price} "
-            f"ratio={stop_cost_ratio:.6f} cost_today={cost_today:.6f} "
-            f"threshold={threshold:.4f} "
-            f"applied(raw)={stop_triggered} shadow(adjusted)={stop_triggered_adjusted} "
-            f"diverged={diverged}"
-        )
-        if diverged:
-            self.log.warning(message, color=LogColor.YELLOW)
-        else:
-            self.log.info(message, color=LogColor.BLUE)
 
     def _untradable_reason(self, stock_code: str, trading_date: date) -> str | None:
         if stock_code in self._suspended_by_date.get(trading_date, set()):
@@ -725,7 +743,7 @@ class TargetModelPredictionsStrategy(OrchestratedStrategyMixin, TargetQuantitySt
         )
 
     def prepare_target_planning(self, trading_date: date, context: ModelTargetPlanningContext):
-        self._seed_active_positions_from_portfolio(trading_date)
+        self._refresh_position_costs(trading_date)
         signal_date = self._resolve_signal_date(trading_date)
         degraded = None if self._has_expected_signal_date(trading_date) else "missing_signal_data"
         request, forced_exits = self._target_planning_request(trading_date, signal_date,
@@ -740,7 +758,7 @@ class TargetModelPredictionsStrategy(OrchestratedStrategyMixin, TargetQuantitySt
             fills[iid] = {"buy_qty": str(buy), "sell_qty": str(sell)}
         return {"context": planning_json(context), "request": planning_json(request),
                 "forced_exits": planning_json(forced_exits), "actual_holdings": quantities,
-                "today_fills": fills}
+                "today_fills": fills, "position_costs": planning_json(self._position_cost_decisions)}
 
     def finish_target_planning(self, request, forced_exits, planning_context, plan,
                                *, error=None, degraded_reason=None) -> ModelTargetPlan | None:
@@ -1156,7 +1174,6 @@ class TargetModelPredictionsStrategy(OrchestratedStrategyMixin, TargetQuantitySt
         """
         held_ids = sorted(self._held_instrument_ids())
         recent_target_dates = self._recent_target_dates(trading_date, held_ids)
-        span_start_dates = self._position_span_start_dates(trading_date, held_ids)
         # Candidate signals are truncated by top_frac/max_positions. Holding ranks
         # come from the separately retained, untruncated prediction universe.
         rank_by_stock = (
@@ -1218,30 +1235,11 @@ class TargetModelPredictionsStrategy(OrchestratedStrategyMixin, TargetQuantitySt
                     ),
                 )
                 continue
-            # Seed the trailing high-water mark from the highest close over the current
-            # holding span, ending at T-2, before the exit rule runs, so trailing
-            # take-profit measures against the true peak (not just the latest close /
-            # today's open). The T-1 close is the comparison price tested against the
-            # resulting stop, so it is excluded from the peak. Missing span coverage
-            # falls back to the existing mark (never regresses).
-            prev_trading_date = previous_trading_date(self._trading_dates, trading_date)
-            span_end_date = (
-                previous_trading_date(self._trading_dates, prev_trading_date)
-                if prev_trading_date is not None
-                else None
-            )
-            self._raise_high_price_to_span_peak(
-                instrument_id,
-                stock_code,
-                span_start_dates.get(instrument_id),
-                span_end_date,
-            )
             exclusion = self._holding_exclusion(
                 trading_date,
                 signal_date,
                 instrument_id,
                 exit_rank,
-                span_start_dates.get(instrument_id),
                 planning_context=planning_context,
             )
             if exclusion is not None:
@@ -1308,10 +1306,9 @@ class TargetModelPredictionsStrategy(OrchestratedStrategyMixin, TargetQuantitySt
             suspended = tick is not None and tick.market_status == MarketStatusAction.SUSPEND
         if suspended or price_limit_state(price, *self._price_limits(instrument_id)) is not None:
             return False, False
-        state = self._active_positions.get(instrument_id)
-        if state is not None and price is not None:
-            cost = float(state.get("entry_price") or 0)
-            if cost > 0 and price > cost * (1 + float(self.config.trailing_take_profit_start)):
+        cost = self._position_costs.get(instrument_id)
+        if cost is not None and cost.unavailable is None and cost.average is not None and price is not None:
+            if price > float(cost.average) * (1 + float(self.config.trailing_take_profit_start)):
                 can_buy = False
         return can_buy, can_sell
 
@@ -1394,298 +1391,6 @@ class TargetModelPredictionsStrategy(OrchestratedStrategyMixin, TargetQuantitySt
         if recent_index is None:
             return 1
         return max(1, today_index - recent_index)
-
-    def _position_span_start_dates(
-        self,
-        trading_date: date,
-        held_ids: list[str],
-    ) -> dict[str, date]:
-        """
-        Resolve the start date of each held instrument's current holding span, keyed by
-        instrument id.
-
-        Query the configured position-snapshot store (the most recent flat->held
-        transition within the trailing window, up to and including today) via the
-        injected loader. Without a loader (backtest), fall back to the position's entry
-        date from ``_active_positions``.
-        """
-        result: dict[str, date] = {}
-        loader = self._position_span_start_loader
-        if loader is not None:
-            cutoff = self._recent_target_cutoff_date(trading_date)
-            stock_codes = [
-                self._stock_code_for_instrument(instrument_id)
-                for instrument_id in held_ids
-            ]
-            stock_codes = [code for code in stock_codes if code]
-            try:
-                raw = loader(trading_date, cutoff, stock_codes)
-            except Exception as exc:
-                if self.log is not None:
-                    self.log.warning(
-                        f"position span-start loader failed: {exc}",
-                        color=LogColor.YELLOW,
-                    )
-                raw = {}
-            by_stock = {normalize_stock_code(code): value for code, value in (raw or {}).items()}
-            for instrument_id in held_ids:
-                stock_code = self._stock_code_for_instrument(instrument_id)
-                value = by_stock.get(stock_code)
-                if value is not None:
-                    result[instrument_id] = pd.Timestamp(value).date()
-            return result
-        # Backtest fallback: the position's entry date.
-        for instrument_id in held_ids:
-            state = self._active_positions.get(instrument_id)
-            if not isinstance(state, dict):
-                continue
-            entry_date = state.get("entry_date")
-            if entry_date is not None:
-                result[instrument_id] = pd.Timestamp(entry_date).date()
-        return result
-
-    def _adjusted_close(self, stock_code: str, day: date) -> float | None:
-        """
-        Back-adjusted daily close (``close * adj_factor``) for ``(stock_code, day)``.
-
-        ``adj_factor`` is a cumulative back-adjustment factor, so ``close * adj_factor``
-        is a continuous series across dividend/split ex-dates and is directly comparable
-        between any two dates. The trailing take-profit runs entirely on this basis so an
-        ex-event inside the window does not register as a phantom price move. Returns
-        ``None`` when the row, close, or factor is missing/non-positive.
-        """
-        row = self._daily_stock_data.get((stock_code, day))
-        if row is None:
-            return None
-        if row.close is None or row.close <= 0:
-            return None
-        if row.adj_factor is None or row.adj_factor <= 0:
-            return None
-        return float(row.close) * float(row.adj_factor)
-
-    def _adj_factor(self, stock_code: str, day: date) -> float | None:
-        """
-        Cumulative back-adjustment factor for ``(stock_code, day)`` from
-        ``_daily_stock_data``. Returns ``None`` when the row or factor is
-        missing/non-positive. Used by the backtest path of ``_stop_cost_ratio``.
-        """
-        row = self._daily_stock_data.get((stock_code, day))
-        if row is None or row.adj_factor is None or row.adj_factor <= 0:
-            return None
-        return float(row.adj_factor)
-
-    def _stop_cost_ratio(
-        self,
-        entry_date: date | None,
-        stock_code: str,
-        trading_date: date,
-    ) -> float:
-        """
-        ``factor_entry / factor_today`` used to restate the raw entry cost onto today's
-        post-ex basis for the stop-loss check, so a dividend/split between entry and today
-        does not trip a phantom stop. ``1.0`` (no adjustment) when there is no ex-event in
-        ``(entry_date, trading_date]`` or the required data is missing.
-
-        ``entry_date`` is the authoritative holding span-start date (from
-        ``live_position_snapshot`` in live), NOT the seed-time ``state["entry_date"]``.
-
-        Live (events loader set): product of per-event coefficients for ex-events in
-        ``(entry_date, trading_date]``. Backtest (no loader): ``adj_factor(entry_date) /
-        adj_factor(trading_date)`` from ClickHouse, which equals that product because
-        ``adj_factor`` is the cumulative coefficient.
-        """
-        if entry_date is None or not stock_code:
-            return 1.0
-        entry_date = pd.Timestamp(entry_date).date()
-        if entry_date >= trading_date:
-            return 1.0
-        loader = self._divid_events_loader
-        if loader is not None:
-            try:
-                events_by_stock = loader([stock_code]) or {}
-            except Exception as exc:
-                if self.log is not None:
-                    self.log.warning(
-                        f"dividend events loader failed: {exc}",
-                        color=LogColor.YELLOW,
-                    )
-                events_by_stock = {}
-            events = events_by_stock.get(stock_code)
-            if events is None:
-                return self._warn_stop_cost_unadjusted(trading_date, stock_code)
-            ratio = 1.0
-            for ex_date, coef in events:
-                ex_date = pd.Timestamp(ex_date).date()
-                if entry_date < ex_date <= trading_date and coef and coef > 0:
-                    ratio *= float(coef)
-            return ratio
-        # Backtest fallback: cumulative adj_factor ratio.
-        factor_entry = self._adj_factor(stock_code, entry_date)
-        factor_today = self._adj_factor(stock_code, trading_date)
-        if factor_entry is None or factor_today is None or factor_today <= 0:
-            return self._warn_stop_cost_unadjusted(trading_date, stock_code)
-        return factor_entry / factor_today
-
-    def _warn_stop_cost_unadjusted(self, trading_date: date, stock_code: str) -> float:
-        warning_key = (trading_date, stock_code)
-        if warning_key not in self._stop_cost_adjust_warnings:
-            self._stop_cost_adjust_warnings.add(warning_key)
-            if self.log is not None:
-                self.log.warning(
-                    "stop-loss using raw entry cost: dividend factor unavailable "
-                    f"date={trading_date} stock_code={stock_code}",
-                    color=LogColor.YELLOW,
-                )
-        return 1.0
-
-    def _highest_close_over_span(
-        self,
-        stock_code: str,
-        span_start_date: date | None,
-        span_end_date: date | None,
-    ) -> float | None:
-        """
-        Highest back-adjusted daily close in ``self._daily_stock_data`` over the holding
-        span ``[span_start_date, span_end_date]`` for ``stock_code``.
-
-        The span end is the second-to-last trading day (T-2), not today: the trailing
-        high-water mark is measured through T-2, and the T-1 close is then tested against
-        the resulting stop. Returns ``None`` when either bound is unknown or no covered
-        positive close is found; warns once per (span_end_date, stock_code) when the span
-        is only partially covered so under-coverage (rolling live window / suspension
-        gaps) is visible.
-        """
-        if span_start_date is None or span_end_date is None or not stock_code:
-            return None
-        span_dates = [
-            value
-            for value in self._trading_dates
-            if span_start_date <= value <= span_end_date
-        ]
-        if not span_dates:
-            return None
-        highest: float | None = None
-        covered = 0
-        for value in span_dates:
-            adjusted = self._adjusted_close(stock_code, value)
-            if adjusted is None:
-                continue
-            covered += 1
-            if highest is None or adjusted > highest:
-                highest = adjusted
-        if covered < len(span_dates):
-            warning_key = (span_end_date, stock_code)
-            if warning_key not in self._span_close_coverage_warnings:
-                self._span_close_coverage_warnings.add(warning_key)
-                self.log.warning(
-                    "trailing high-water span not fully covered by daily close data: "
-                    f"span_end={span_end_date} stock_code={stock_code} "
-                    f"span_start={span_start_date} covered={covered}/{len(span_dates)}",
-                    color=LogColor.YELLOW,
-                )
-        return highest
-
-    def _raise_high_price_to_span_peak(
-        self,
-        instrument_id: str,
-        stock_code: str,
-        span_start_date: date | None,
-        span_end_date: date | None,
-    ) -> None:
-        """
-        Raise a held position's tracked ``high_price`` to the highest close over its
-        current holding span ``[span_start_date, span_end_date]`` (end = T-2). Never
-        lowers the existing mark (missing-data safe): when the span is unknown or
-        uncovered, the previously-seeded value stands.
-        """
-        state = self._active_positions.get(instrument_id)
-        if not isinstance(state, dict):
-            return
-        span_peak = self._highest_close_over_span(stock_code, span_start_date, span_end_date)
-        if span_peak is None or span_peak <= 0:
-            return
-        previous_high = state.get("high_price")
-        if previous_high is None or span_peak > float(previous_high):
-            state["high_price"] = span_peak
-
-    def _prev_trading_close(self, stock_code: str, trading_date: date) -> float | None:
-        """
-        Back-adjusted close of the previous trading day (T-1) from
-        ``self._daily_stock_data``.
-
-        This is the comparison price for the trailing-take-profit check: the peak is
-        measured (adjusted) through T-2, then T-1's adjusted close is tested against the
-        resulting stop. Using the adjusted basis on both sides keeps a dividend/split
-        ex-date between T-2 and T-1 from registering as a phantom move. Returns ``None``
-        when T-1, its close, or its factor is unavailable.
-        """
-        if not stock_code:
-            return None
-        prev_date = previous_trading_date(self._trading_dates, trading_date)
-        if prev_date is None:
-            return None
-        return self._adjusted_close(stock_code, prev_date)
-
-    def _current_adjustment_factor(self, stock_code: str, trading_date: date) -> float | None:
-        """Restate intraday prices onto the existing adjusted historical basis."""
-        if self._divid_events_loader is None:
-            return self._adj_factor(stock_code, trading_date)
-        # Live reference data ends at T-1. The existing corporate-action loader
-        # supplies today's ex-date coefficient: raw_today = raw_prev * ratio,
-        # hence adjusted_today = raw_today * factor_prev / ratio.
-        previous = previous_trading_date(self._trading_dates, trading_date)
-        if previous is None:
-            return None
-        factor = self._adj_factor(stock_code, previous)
-        if factor is None:
-            return None
-        return factor / self._stop_cost_ratio(previous, stock_code, trading_date)
-
-    def _adjusted_entry_cost(
-        self,
-        entry_date: date | None,
-        stock_code: str,
-        trading_date: date,
-        cost_price: float,
-    ) -> float | None:
-        """
-        Entry cost on the back-adjusted basis, for the trailing activation gate only.
-
-        The peak and T-1 comparison close are adjusted, so the activation gate
-        (``high_price >= cost*(1+activation)``) must compare against an adjusted cost:
-        ``entry_price * adj_factor(entry_date)``. ``entry_date`` is the authoritative
-        holding span-start date (not the seed-time ``state["entry_date"]``).
-
-        Returns ``None`` when the entry-date factor cannot be resolved (unknown entry
-        date, or the entry-date ``adj_factor`` row is absent — e.g. the rolling live
-        window predates entry). ``None`` means the gate has no comparable cost and
-        trailing MUST NOT arm: comparing the adjusted peak against a raw cost would be a
-        basis mismatch that spuriously arms (for a back-adjust factor > 1, always in the
-        arming direction) and fires a phantom take-profit. Warns once per
-        (trading_date, stock_code) so the missing coverage is visible.
-        """
-        if cost_price <= 0:
-            return None
-        if entry_date is not None and stock_code:
-            entry_day = pd.Timestamp(entry_date).date()
-            # Same-day (or future) entry: no trading day has elapsed since entry, so no
-            # ex-event can sit between entry and now — raw cost IS the adjusted cost on
-            # this basis (factor ratio 1). Return it directly (no warning; it would
-            # otherwise fire for every fresh position).
-            if entry_day >= trading_date:
-                return cost_price
-            row = self._daily_stock_data.get((stock_code, entry_day))
-            if row is not None and row.adj_factor is not None and row.adj_factor > 0:
-                return cost_price * float(row.adj_factor)
-        warning_key = (trading_date, stock_code)
-        if warning_key not in self._entry_cost_adjust_warnings:
-            self._entry_cost_adjust_warnings.add(warning_key)
-            self.log.warning(
-                "trailing activation disabled: adj_factor unavailable on entry date "
-                f"trading_date={trading_date} stock_code={stock_code} entry_date={entry_date}",
-                color=LogColor.YELLOW,
-            )
-        return None
 
     def _open_price_with_source(
         self, instrument_id_text: str, *, planning_context: ModelTargetPlanningContext | None = None,
@@ -1871,44 +1576,6 @@ class TargetModelPredictionsStrategy(OrchestratedStrategyMixin, TargetQuantitySt
         if not isinstance(info, dict):
             return ""
         return str(info.get("name", "") or "")
-
-    def _update_trailing_state(
-        self,
-        state: dict[str, Any],
-        close_price: float | None,
-        cost_price: float | None,
-    ) -> dict[str, Any]:
-        result = {"triggered": False, "high_price": state.get("high_price"), "stop_price": None}
-        # The high-water mark is the highest close over [span_start, T-2], injected by
-        # _raise_high_price_to_span_peak before this runs. close_price here is the T-1
-        # close used only to test the stop -- it must NOT ratchet the mark (the peak
-        # excludes T-1 by construction).
-        high_price = state.get("high_price")
-        if high_price is None or float(high_price) <= 0:
-            return result
-        high_price = float(high_price)
-        result["high_price"] = high_price
-        if close_price is None or close_price <= 0:
-            return result
-        trailing_pct = float(self.config.trailing_take_profit)
-        # cost_price is the adjusted entry cost; None means the entry-date factor was
-        # unavailable (see _adjusted_entry_cost). Both the peak and the T-1 close are on
-        # the adjusted basis, so without a comparable adjusted cost the activation gate
-        # cannot be evaluated -- do NOT arm (comparing against a raw cost would be a
-        # basis mismatch that spuriously fires). Leaving the stop unset here does not
-        # touch stop-loss, which runs independently on the raw basis.
-        if trailing_pct <= 0 or cost_price is None or cost_price <= 0:
-            state["trailing_stop_price"] = None
-            return result
-        activation_pct = max(0.0, float(self.config.trailing_take_profit_start))
-        if high_price < cost_price * (1.0 + activation_pct):
-            state["trailing_stop_price"] = None
-            return result
-        stop_price = high_price * (1.0 - trailing_pct)
-        state["trailing_stop_price"] = stop_price
-        result["stop_price"] = stop_price
-        result["triggered"] = close_price <= stop_price
-        return result
 
     def _record_signal(
         self,

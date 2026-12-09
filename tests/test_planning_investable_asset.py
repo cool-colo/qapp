@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from msgspec.structs import replace
 
+from strategies.position_cost import PositionCost
 from strategies.model_target_planners import RiskManagerModelTargetPlanner
 from tests.test_opening_auction import replay_fixture, timestamp
 
@@ -24,11 +25,14 @@ class PlanningInvestableAssetTest(unittest.TestCase):
                 trailing_take_profit=0.06, trailing_take_profit_start=0.15,
             ),
         )
+        self.engine.run(end=timestamp("2026-07-08 09:23:00"))
         self.strategy.clock.set_time(timestamp("2026-07-08 10:00:00"))
         self.strategy._roll_trading_day(DAY)
-        self.strategy._active_positions[A] = {
-            "entry_price": 11, "high_price": 11, "entry_date": date(2026, 7, 7),
-        }
+        self.strategy._position_costs[A] = PositionCost(
+            average=Decimal(11), adjusted_average=Decimal(11), peak=Decimal(11),
+            entry_date=date(2026, 7, 7), factors={DAY: Decimal(1)},
+        )
+        self.strategy._position_cost_decisions[A] = {}
         self.planner = RiskManagerModelTargetPlanner(
             "http://risk-manager.test", "cn_a_basic_constraints_integer_lots", "test",
             "backtest", log=self.strategy.log,
@@ -81,17 +85,15 @@ class PlanningInvestableAssetTest(unittest.TestCase):
         self.assertAlmostEqual(request.investable_asset, 97000 * 1.01)
 
     def test_trailing_take_profit_does_not_reduce_sizing_basis(self):
-        self.strategy._active_positions[A]["entry_price"] = 8
-        with (
-            patch.object(self.strategy, "_current_adjustment_factor", return_value=1.0),
-            patch.object(self.strategy, "_adjusted_entry_cost", return_value=8.0),
-        ):
-            request, exits = self.request()
+        self.strategy._position_costs[A].average = Decimal(8)
+        self.strategy._position_costs[A].adjusted_average = Decimal(8)
+        request, exits = self.request()
         self.assertEqual(exits[A].reason, "trailing_take_profit_triggered")
         self.assertEqual([h.instrument_id for h in request.current_holdings], [B])
         self.assertAlmostEqual(request.investable_asset, 97000 * 1.005)
 
     def test_missing_held_position_price_does_not_silently_reduce_budget(self):
+        self.strategy._last_close.clear()
         with self.assertRaisesRegex(ValueError, f"valid price to value holding {A}"):
             self.request(snapshot={})
 

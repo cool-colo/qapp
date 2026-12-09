@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import unittest
 from datetime import date
+from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -20,15 +21,11 @@ from strategies.model_target_planners import ModelTargetPlanningContext
 from strategies.model_target_planners import TargetContext
 from strategies.model_target_planners import TargetInfo
 from strategies.target_quantities import TickSnapshot
+from strategies.position_cost import PositionCost
 
 
 class HoldingExclusionTest(unittest.TestCase):
-    """
-    The stop-loss / trailing-take-profit business logic is unchanged; it now runs as an
-    *exclusion* filter (``_holding_exclusion``) that keeps a held position out of the
-    risk-manager ``current_holdings`` so the optimizer unwinds it, rather than mutating
-    ``_active_positions`` in place.
-    """
+    """Local exit rules exclude holdings and record their decision inputs."""
 
     def _make_stub(
         self,
@@ -46,14 +43,7 @@ class HoldingExclusionTest(unittest.TestCase):
             _stock_code_for_instrument = TargetModelPredictionsStrategy._stock_code_for_instrument
             _today_open_price = TargetModelPredictionsStrategy._today_open_price
             _log_missing_exit_open_price = TargetModelPredictionsStrategy._log_missing_exit_open_price
-            _update_trailing_state = TargetModelPredictionsStrategy._update_trailing_state
             _record_signal = TargetModelPredictionsStrategy._record_signal
-            _prev_trading_close = TargetModelPredictionsStrategy._prev_trading_close
-            _adjusted_close = TargetModelPredictionsStrategy._adjusted_close
-            _adjusted_entry_cost = TargetModelPredictionsStrategy._adjusted_entry_cost
-            _adj_factor = TargetModelPredictionsStrategy._adj_factor
-            _stop_cost_ratio = TargetModelPredictionsStrategy._stop_cost_ratio
-            _log_stop_loss_shadow = TargetModelPredictionsStrategy._log_stop_loss_shadow
 
         strategy = HoldingStub()
         strategy.config = SimpleNamespace(
@@ -63,6 +53,17 @@ class HoldingExclusionTest(unittest.TestCase):
         )
         strategy.log = MagicMock()
         strategy._active_positions = active_positions
+        strategy._position_cost_decisions = {iid: {} for iid in active_positions}
+        strategy._position_costs = {
+            iid: PositionCost(
+                average=Decimal(str(state["entry_price"])),
+                adjusted_average=Decimal(str(state["entry_price"])),
+                entry_date=state.get("entry_date", date(2026, 7, 8)),
+                peak=Decimal(str(state["high_price"])),
+                factors={date(2026, 7, 7): Decimal(1), date(2026, 7, 8): Decimal(1)},
+            )
+            for iid, state in active_positions.items()
+        }
         strategy._today_open = today_open
         strategy._last_close = last_close
         strategy._stock_by_instrument = {"000001.SZ.QMT": "000001.SZ"}
@@ -74,8 +75,6 @@ class HoldingExclusionTest(unittest.TestCase):
             DailyStockData("000001.SZ", day, close=last_close.get("000001.SZ.QMT"), adj_factor=1.0)
             for day in strategy._trading_dates
         ])
-        strategy._divid_events_loader = None
-        strategy._entry_cost_adjust_warnings = set()
         strategy.signal_events = []
         return strategy
 
@@ -99,7 +98,6 @@ class HoldingExclusionTest(unittest.TestCase):
             signal_date=date(2026, 7, 7),
             instrument_id=instrument_id,
             exit_rank=1,
-            span_start_date=date(2026, 7, 1),
         )
 
         self.assertEqual(reason, "stop_triggered")
@@ -128,7 +126,6 @@ class HoldingExclusionTest(unittest.TestCase):
             signal_date=date(2026, 7, 7),
             instrument_id=instrument_id,
             exit_rank=1,
-            span_start_date=date(2026, 7, 1),
         )
 
         self.assertEqual(reason, "stop_triggered")
@@ -160,7 +157,6 @@ class HoldingExclusionTest(unittest.TestCase):
             signal_date=date(2026, 7, 7),
             instrument_id=instrument_id,
             exit_rank=1,
-            span_start_date=date(2026, 7, 1),
         )
 
         self.assertIsNone(reason)
@@ -179,7 +175,7 @@ class HoldingExclusionTest(unittest.TestCase):
         strategy.config.trailing_take_profit_start = 0.15
 
         reason = strategy._holding_exclusion(
-            trading_date, date(2026, 7, 7), instrument_id, 1, span_start_date=trading_date,
+            trading_date, date(2026, 7, 7), instrument_id, 1,
         )
 
         self.assertIsNone(reason)
@@ -206,7 +202,6 @@ class HoldingExclusionTest(unittest.TestCase):
             signal_date=date(2026, 7, 7),
             instrument_id=instrument_id,
             exit_rank=1,
-            span_start_date=date(2026, 7, 1),
         )
 
         self.assertEqual(reason, "suspended")
@@ -224,9 +219,6 @@ class BuildCurrentHoldingsTest(unittest.TestCase):
             _today_open_price = TargetModelPredictionsStrategy._today_open_price
             _open_price_with_source = TargetModelPredictionsStrategy._open_price_with_source
             _is_suspended_status = TargetModelPredictionsStrategy._is_suspended_status
-            _position_span_start_dates = TargetModelPredictionsStrategy._position_span_start_dates
-            _raise_high_price_to_span_peak = TargetModelPredictionsStrategy._raise_high_price_to_span_peak
-            _highest_close_over_span = TargetModelPredictionsStrategy._highest_close_over_span
             _planning_permissions = TargetModelPredictionsStrategy._planning_permissions
 
         strategy = HoldingStub()
@@ -236,7 +228,7 @@ class BuildCurrentHoldingsTest(unittest.TestCase):
         strategy._signals_by_date = {}
         strategy._prediction_ranks_by_date = {}
         strategy._recent_target_loader = None
-        strategy._position_span_start_loader = None
+        strategy._position_costs = {}
         strategy.config = SimpleNamespace(trailing_take_profit_start=0.15)
         strategy._market_status = {}
         strategy._last_close = {}
@@ -424,7 +416,7 @@ class ComputeDailyTargetPlanTest(unittest.TestCase):
         strategy._target_version = ""
         signal_date = date(2026, 7, 7)
         strategy.log = MagicMock()
-        strategy._seed_active_positions_from_portfolio = MagicMock()
+        strategy._refresh_position_costs = MagicMock()
         strategy._target_planning_request = MagicMock(return_value=("request", {}))
         strategy._signals_by_date = {signal_date: signals}
         strategy._trading_dates = [signal_date, date(2026, 7, 8)]
@@ -447,7 +439,7 @@ class ComputeDailyTargetPlanTest(unittest.TestCase):
 
         _, _, degraded = strategy.prepare_target_planning(date(2026, 7, 8), "snapshot")
 
-        strategy._seed_active_positions_from_portfolio.assert_called_once_with(date(2026, 7, 8))
+        strategy._refresh_position_costs.assert_called_once_with(date(2026, 7, 8))
         strategy._target_planning_request.assert_called_once_with(
             date(2026, 7, 8),
             signal_date,
@@ -461,7 +453,7 @@ class ComputeDailyTargetPlanTest(unittest.TestCase):
 
         _, _, degraded = strategy.prepare_target_planning(date(2026, 7, 8), "snapshot")
 
-        strategy._seed_active_positions_from_portfolio.assert_called_once_with(date(2026, 7, 8))
+        strategy._refresh_position_costs.assert_called_once_with(date(2026, 7, 8))
         strategy._target_planning_request.assert_called_once_with(
             date(2026, 7, 8),
             date(2026, 7, 7),
@@ -592,7 +584,7 @@ class BuildCandidatesTest(unittest.TestCase):
             _is_suspended_status = TargetModelPredictionsStrategy._is_suspended_status
 
         strategy = CandidateStub()
-        strategy._active_positions = {}
+        strategy._position_costs = {}
         signal_date = date(2026, 7, 7)
         instrument_id = InstrumentId.from_str("000001.SZ.QMT")
         strategy.log = MagicMock()

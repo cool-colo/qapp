@@ -13,6 +13,8 @@ import unittest
 
 from lives._target_model_node import LiveTargetModelPredictionsStrategy
 from lives.broker_data_source import BigQmtBrokerDataSource
+from strategies.position_cost import PositionCost
+from market_data import DailyStockData
 from strategies.model_target_planners import ModelTargetPlanningContext
 from strategies.model_target_planners import ModelTargetInstrumentContext
 from tests.test_opening_auction import replay_fixture, timestamp
@@ -98,7 +100,12 @@ class ModelTargetPlanningContextTest(unittest.TestCase):
         try:
             strategy.clock.set_time(timestamp("2026-07-08 10:00:00"))
             strategy._roll_trading_day(DAY)
-            strategy._active_positions[A] = {"entry_price": 10, "high_price": 10}
+            previous = date(2026, 7, 7)
+            strategy._position_costs[A] = PositionCost(
+                average=Decimal(10), adjusted_average=Decimal(10), entry_date=previous,
+                factors={DAY: Decimal(1), previous: Decimal(1)},
+            )
+            strategy._position_cost_decisions[A] = {}
             context = strategy.planning_context_builder.build(DAY, stage="continuous", snapshot={
                 A: {"last_price": 9.4, "open": 10, "last_close": 10},
             })
@@ -190,9 +197,17 @@ class ModelTargetPlanningContextTest(unittest.TestCase):
         try:
             strategy.clock.set_time(timestamp("2026-07-08 09:24:01"))
             strategy._roll_trading_day(DAY)
-            strategy._active_positions[A] = {"entry_price": 10, "high_price": 10}
+            previous = date(2026, 7, 7)
+            strategy._position_costs[A] = PositionCost(
+                average=Decimal(10), adjusted_average=Decimal(10), entry_date=previous,
+                factors={DAY: Decimal(1), previous: Decimal(1)},
+            )
+            strategy._position_cost_decisions[A] = {}
+            strategy._daily_stock_data["000001.SZ", previous] = DailyStockData(
+                "000001.SZ", previous, close=9.4,
+            )
             context = strategy.planning_context_builder.build(DAY, stage="opening_auction", snapshot={
-                A: {"last_close": 9.4},
+                A: {"last_close": 9.3},
             })
             self.assertEqual(strategy._holding_exclusion(DAY, date(2026, 7, 7), A, 1,
                                                         planning_context=context), "stop_triggered")

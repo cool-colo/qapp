@@ -22,13 +22,13 @@ from backtests.target_model_predictions.run_backtest import BacktestTargetModelP
 from strategies.replan_triggers import ReplanTriggerTracker, price_limit_state
 from strategies.model_target_planners.risk_manager import RiskManagerModelTargetPlanner
 from strategies.replanning import PlanningAttempt, ReplanningBusyError, planning_json
+from strategies.position_cost import CostFill, PositionCheckpoint, PositionCost
 from strategies.strategy_params import StrategyParams
 from strategies.model_target_planners import ModelTargetPlanningContext, ModelTargetInstrumentContext
 from strategies.model_target_planners import ModelTargetPlan, TargetInfo, TargetContext
 from strategies.trading_control import SELL_REASON, SELL_ALL_REASON
 from lives.control_server import LiveControlServer
 from lives.snapshot_recorder import SnapshotRecorder, SnapshotRecorderConfig
-from market_data import DailyStockData
 from nautilus_trader.model.enums import OrderSide
 from nautilus_trader.model.identifiers import InstrumentId
 from nautilus_trader.model.instruments import Equity
@@ -87,6 +87,8 @@ class ReplanningTests(unittest.TestCase):
         self.assertEqual(result.degraded_reason, "risk_manager_failure")
 
     def test_direction_limits_and_profit_use_one_shared_permission_path(self):
+        self.engine.run(end=timestamp("2026-07-08 09:23:00"))
+        self.strategy.clock.set_time(timestamp("2026-07-08 14:30:00"))
         self.strategy.restore_today_fills(DAY, [{"trade_id": "buy1", "instrument_id": A, "side": "buy", "quantity": 100}])
         self.assertEqual(self.strategy._planning_permissions(A, DAY, planning_context=self.context()), (True, False))
         self.strategy.restore_today_fills(DAY, [{"trade_id": "sell1", "instrument_id": A, "side": "sell", "quantity": 100}])
@@ -94,12 +96,19 @@ class ReplanningTests(unittest.TestCase):
                                                            planning_context=self.context())
         candidate = next(c for c in request.candidates if c.instrument_id == A)
         self.assertFalse(candidate.can_buy)
-        self.strategy._active_positions[B] = {"entry_price": 10, "high_price": 10}
+        self.strategy._position_costs[B] = PositionCost(average=Decimal(10))
         self.assertFalse(self.strategy._planning_permissions(B, DAY, planning_context=self.context())[0])
 
     def test_partial_stop_sends_locked_remainder_and_sets_final_target(self):
-        self.strategy._active_positions[A] = {"entry_price": 10, "high_price": 10,
-                                               "entry_date": date(2026, 7, 7)}
+        self.engine.run(end=timestamp("2026-07-08 09:23:00"))
+        self.strategy.clock.set_time(timestamp("2026-07-08 14:30:00"))
+        previous = date(2026, 7, 7)
+        self.strategy.configure_position_cost_loader(lambda day, ids: (
+            {A: [PositionCheckpoint(previous, False, 0)]},
+            {A: [CostFill(previous, "opening", 1, "buy", Decimal(600), Decimal(10)),
+                 CostFill(DAY, "buy1", 2, "buy", Decimal(400), Decimal(10))]},
+        ))
+        self.strategy.configure_divid_events_loader(lambda codes: {"000001.SZ": []})
         self.strategy.restore_today_fills(DAY, [{"trade_id": "buy1", "instrument_id": A, "side": "buy", "quantity": 400}])
         with patch.object(self.strategy, "_held_instrument_ids", return_value={A}), \
              patch.object(self.strategy, "_current_quantity", return_value=Decimal(1000)):
@@ -301,17 +310,17 @@ class ReplanningTests(unittest.TestCase):
 
     def test_live_trailing_comparison_uses_corporate_action_adjustment_not_intraday_high(self):
         previous = date(2026, 7, 7)
-        self.strategy._daily_stock_data[("000001.SZ", previous)] = DailyStockData(
-            stock_code="000001.SZ", trade_date=previous, close=12, adj_factor=2)
-        self.strategy.configure_divid_events_loader(lambda codes: {"000001.SZ": [(DAY, .9)]})
-        self.strategy._active_positions[A] = {"entry_price": 10, "high_price": 30}
-        self.assertAlmostEqual(self.strategy._current_adjustment_factor("000001.SZ", DAY), 2 / .9)
-        with patch.object(self.strategy, "_adjusted_entry_cost", return_value=20), \
-             patch.object(self.strategy, "_update_trailing_state", wraps=self.strategy._update_trailing_state) as trailing:
-            self.strategy._holding_exclusion(DAY, previous, A, 1, previous,
-                                              planning_context=self.context(11))
-        self.assertAlmostEqual(trailing.call_args.args[1], 11 * 2 / .9)
-        self.assertEqual(self.strategy._active_positions[A]["high_price"], 30)
+        self.strategy.configure_divid_events_loader(lambda codes: {"000001.SZ": [(DAY, 1.25)]})
+        self.strategy.configure_position_cost_loader(lambda day, ids: (
+            {A: [PositionCheckpoint(previous, False, 0)]},
+            {A: [CostFill(previous, "buy1", 1, "buy", Decimal(1000), Decimal(10))]},
+        ))
+        with patch.object(self.strategy, "_held_quantities", return_value={A: 1000}):
+            self.strategy._refresh_position_costs(DAY)
+        self.strategy._holding_exclusion(DAY, previous, A, 1, planning_context=self.context(11))
+        decision = self.strategy._position_cost_decisions[A]
+        self.assertEqual(decision["trailing_price"], Decimal("13.75"))
+        self.assertIsNone(decision["high_price"])
 
     def test_control_auto_switch_persists_before_changing_memory(self):
         writer = MagicMock()
