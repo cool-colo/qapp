@@ -50,8 +50,10 @@ A local, read-only dashboard for the live trading data this repo persists:
   visibility only: weights always use all planned buy and sell opening notionals.
   Weighted contributions sum to the total curve, including stop-loss exits.
 - **按日快照** — asset / positions / target portfolio / orders / trades for a chosen
-  date + phase. Hovering or clicking a stock code opens a menu for **个股 K 线**
-  and **实时分钟线**; keyboard focus supports the same menu.
+  date + phase. Hovering or clicking a stock code opens a menu for **个股 K 线**,
+  **实时分钟 K 线**, and **信号 R 线**. The same menu supports keyboard access.
+  Click the stock name to open all three charts on one page. The charts use the
+  row's trading date when available and Shanghai's current date otherwise.
 - **收益报表** — strategy returns and excess returns against CSI 2000
   (`932000.INDX`). Benchmark history comes from ClickHouse `ricequant_index_daily`
   using `close / prev_close - 1`. If today's daily row is not loaded, the latest
@@ -82,7 +84,7 @@ A local, read-only dashboard for the live trading data this repo persists:
   account's **buy (red ↑) / sell (green ↓)** fills overlaid as markers. Changing a date
   or the 显示买卖点 option redraws right away (as it does in **对比**, where a date change
   re-plots whenever at least one series is added).
-- **实时分钟线** — minute close-price line or minute candles from
+- **实时分钟 K 线** — one-minute OHLC candles from
   `ricequant_stock_minute_realtime`, with market volume below and opening-price bp
   in the tooltip. The page defaults to today in Asia/Shanghai, supports a date
   selector and optional 15-second refresh, and is available without a live-node API.

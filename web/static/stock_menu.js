@@ -27,7 +27,8 @@
     anchor = target;
     menu.innerHTML = `<div class="stock-menu-code"></div>
       <button type="button" role="menuitem" data-chart="kline">个股 K 线</button>
-      <button type="button" role="menuitem" data-chart="minute">实时分钟线</button>`;
+      <button type="button" role="menuitem" data-chart="minute">实时分钟 K 线</button>
+      <button type="button" role="menuitem" data-chart="rline">信号 R 线</button>`;
     menu.querySelector(".stock-menu-code").textContent = target.dataset.code;
     menu.hidden = false;
     target.setAttribute("aria-expanded", "true");
@@ -64,7 +65,8 @@
     const code = anchor.dataset.code, day = anchor.dataset.stockDate;
     hide();
     if (button.dataset.chart === "kline") openKline(code, day);
-    else openRealtimeMinute(code);
+    else if (button.dataset.chart === "minute") openRealtimeMinute(code);
+    else if (button.dataset.chart === "rline") openRline(code);
   });
   document.addEventListener("keydown", (event) => {
     const target = event.target.closest && event.target.closest("a.klink");

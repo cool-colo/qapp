@@ -364,9 +364,8 @@ a.klink:hover { text-decoration: underline; }
 .loss-stocks-panel .ms-opt { align-items: flex-start; }
 .loss-stocks-panel small { display: block; color: var(--muted); }
 
-/* Stock-name link → 信号R线 (orange, matching the score line); code link stays blue. */
-a.rlink { color: #ffa726; cursor: pointer; text-decoration: none; }
-a.rlink:hover { text-decoration: underline; }
+a.stock-name-link { color: #ffa726; text-decoration: none; }
+a.stock-name-link:hover, a.stock-name-link:focus-visible { text-decoration: underline; }
 
 /* Delayed stock-name hover card, outside scrollable table containers. */
 .stock-hover-panel {
@@ -406,6 +405,14 @@ a.rlink:hover { text-decoration: underline; }
 
 .chart { width: calc(100% - 40px); height: 460px; margin: 16px 20px; background: var(--panel); border-radius: 6px; }
 .chart-tall { height: 620px; }
+.stock-page-header { align-items: center; }
+.stock-page-header h2 { margin: 0; font-size: 17px; overflow-wrap: anywhere; }
+.stock-chart-section { padding: 16px 20px; }
+.stock-chart-section + .stock-chart-section { border-top: 1px solid var(--border); }
+.stock-chart-section h3 { margin: 0 0 10px; font-size: 14px; }
+.stock-chart-section .chart { width: 100%; margin: 12px 0 0; }
+.stock-chart-section .trade-summary-meta { margin: 8px 0 0; }
+.stock-chart-section .trade-summary-meta:empty { display: none; }
 .auction-chart-section { padding: 12px 18px; }
 .auction-charts { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
 .auction-charts h3 { margin: 10px 0 5px; font-size: 13px; }

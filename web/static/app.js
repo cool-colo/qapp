@@ -226,6 +226,7 @@ function onAccountChanged() {
     openingAuctionSelected = null;
     $("#auction-table").replaceChildren();
     setOpeningAuctionRows([]);
+    if ($("#tab-stock.active")) loadStockCharts();
     return;
   }
   loadSnapshotDates();
@@ -252,6 +253,7 @@ function refreshActiveTab() {
   else if (tab === "kline") { if ($("#kline-code").value.trim()) plotKline(); }
   else if (tab === "minute") plotRealtimeMinute(true);
   else if (tab === "rline") { if ($("#rline-code").value.trim()) plotRline(); }
+  else if (tab === "stock") loadStockCharts();
   else if (tab === "realtime") loadRealtime();
   else if (tab === "stratinfo") loadStratInfo();
   else if (tab === "control") loadControlPage();
@@ -377,19 +379,20 @@ $$(".subtab").forEach((btn) => {
   });
 });
 
-// --- Back navigation for 个股K线 / 信号R线 -----------------------------------
+// --- Back navigation for stock charts and order execution -------------------
 // A name/code link jump switches tabs by toggling .active classes, losing the
 // origin. Before jumping we snapshot the active nav-item (and, if it's the
 // snapshot tab, its active sub-tab) so 返回 can re-open exactly where we came
 // from by replaying the original clicks. Cleared once consumed.
 let jumpOrigin = null;
-function captureJumpOrigin() {
+function captureJumpOrigin(trigger = null) {
   const nav = document.querySelector(".nav-item.active");
   if (!nav) { jumpOrigin = null; return; }
   const activeSub = document.querySelector(".subtab.active");
-  jumpOrigin = { nav, sub: activeSub ? activeSub.dataset.sub : null };
+  jumpOrigin = { nav, sub: activeSub ? activeSub.dataset.sub : null, trigger, scrollY: window.scrollY };
 }
 function updateBackButtons() {
+  $("#stock-back").hidden = !jumpOrigin;
   $("#kline-back").hidden = !jumpOrigin;
   $("#rline-back").hidden = !jumpOrigin;
   $("#minute-back").hidden = !jumpOrigin;
@@ -405,7 +408,12 @@ function goBackFromChart() {
     const sub = document.querySelector(`.subtab[data-sub="${origin.sub}"]`);
     if (sub) sub.click();
   }
+  if (origin.trigger) {
+    (origin.trigger.isConnected ? origin.trigger : origin.nav).focus({ preventScroll: true });
+    window.scrollTo(0, origin.scrollY);
+  }
 }
+$("#stock-back").addEventListener("click", goBackFromChart);
 $("#kline-back").addEventListener("click", goBackFromChart);
 $("#rline-back").addEventListener("click", goBackFromChart);
 $("#minute-back").addEventListener("click", goBackFromChart);
@@ -618,16 +626,14 @@ function renderTable(container, rows, opts = {}) {
       : (c.includes("pnl") || c.includes("rate") || c.includes("excess"));
     if (wantSign) cls += signClass(v);
     if (c === "side" && typeof v === "string") cls += v.toLowerCase() === "buy" ? " pos" : " neg";
-    // Code column → 个股K线 (.klink); name column → 信号R线 (.rlink). The 信号 table keys
-    // its name column "name", the others "stock_name"; either way the code comes from
-    // row.stock_code (present on every linkable row via attach_names).
+    // Codes open the chart menu. Names open the stock page and retain the quote tooltip.
     if (allowLink && linkStock && row && row.stock_code) {
+      const code = escapeHtml(row.stock_code);
+      const stockDate = escapeHtml(String(opts.stockInfoDate || row.trade_date || "").slice(0, 10));
       if (c === "stock_code") {
-        const stockDate = String(opts.stockInfoDate || row.trade_date || "").slice(0, 10);
-        disp = `<a class="klink" role="button" tabindex="0" aria-haspopup="menu" aria-expanded="false" data-code="${escapeHtml(row.stock_code)}" data-stock-date="${escapeHtml(stockDate)}">${disp || escapeHtml(row.stock_code)}</a>`;
+        disp = `<a class="klink" role="button" tabindex="0" aria-haspopup="menu" aria-expanded="false" data-code="${code}" data-stock-date="${stockDate}">${disp || code}</a>`;
       } else if (c === "stock_name" || c === "name") {
-        const stockDate = String(opts.stockInfoDate || row.trade_date || "").slice(0, 10);
-        disp = `<a class="rlink stock-hover-trigger" data-code="${row.stock_code}" data-stock-date="${stockDate}">${disp || row.stock_code}</a>`;
+        disp = `<a href="#tab-stock" class="stock-name-link stock-hover-trigger" data-code="${code}" data-stock-date="${stockDate}">${disp || code}</a>`;
       }
     }
     return `<td class="${cls}">${disp}</td>`;
@@ -714,8 +720,6 @@ function renderTable(container, rows, opts = {}) {
     table.querySelectorAll("th .filter-btn").forEach((btn) => {
       btn.parentElement.classList.toggle("has-filter", filterActive(state.filters[btn.dataset.filterCol]));
     });
-    // Stock-code menus use delegated handlers; names still open signal charts.
-    el.querySelectorAll("a.rlink").forEach((a) => a.addEventListener("click", () => openRline(a.dataset.code)));
     if (opts.onRender) opts.onRender(el);
     opts.onView?.(view);
   }
@@ -2672,7 +2676,69 @@ $("#oe-clear-focus").addEventListener("click", () => {
 });
 
 // ---------------------------------------------------------------------------
-// K-line tab
+// Stock detail and shared chart loading
+// ---------------------------------------------------------------------------
+const stockDetailTab = $("#tab-stock");
+const stockChartDraws = new Map();
+
+function stockChartCode(view) {
+  return view.startsWith("stock-") ? stockDetailTab.dataset.code : $(`#${view}-code`).value.trim();
+}
+
+function isStockChartVisible(view) {
+  return $(`#${view}-chart`).closest(".tab-panel").classList.contains("active");
+}
+
+function beginStockChartDraw(view, accountScoped = false) {
+  const draw = Symbol();
+  const { source, account } = state;
+  stockChartDraws.set(view, draw);
+  return () => stockChartDraws.get(view) === draw && isStockChartVisible(view) &&
+    (!accountScoped || (state.source === source && state.account === account));
+}
+
+function stockDetailStartDate(day, months) {
+  const date = new Date(`${day}T00:00:00Z`);
+  const dayOfMonth = date.getUTCDate();
+  date.setUTCDate(1);
+  date.setUTCMonth(date.getUTCMonth() - months);
+  const lastDay = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 0)).getUTCDate();
+  date.setUTCDate(Math.min(dayOfMonth, lastDay));
+  return iso(date);
+}
+
+function loadStockCharts() {
+  plotKline(true, "stock-kline");
+  plotRealtimeMinute(true, "stock-minute");
+  plotRline(true, "stock-rline");
+}
+
+document.addEventListener("click", (event) => {
+  const link = event.target.closest?.("a.stock-name-link");
+  if (!link) return;
+  event.preventDefault();
+  captureJumpOrigin(link);
+  const { code, stockDate } = link.dataset;
+  const day = stockDate || shanghaiTodayISO();
+  const name = link.textContent.trim();
+  stockDetailTab.dataset.code = code;
+  $("#stock-title").textContent = name && name !== code ? `${name} · ${code}` : code;
+  $("#stock-kline-start").value = stockDetailStartDate(day, 6);
+  $("#stock-kline-end").value = day;
+  $("#stock-minute-date").value = day;
+  $("#stock-rline-start").value = stockDetailStartDate(day, 1);
+  $("#stock-rline-end").value = day;
+  $$(".nav-group").forEach((group) => group.classList.remove("open"));
+  $$(".nav-item.active, .tab-panel.active").forEach((active) => active.classList.remove("active"));
+  stockDetailTab.classList.add("active");
+  updateBackButtons();
+  window.scrollTo(0, 0);
+  $("#stock-title").focus({ preventScroll: true });
+  loadStockCharts();
+});
+
+// ---------------------------------------------------------------------------
+// Daily K-line
 // ---------------------------------------------------------------------------
 const iso = (d) => d.toISOString().slice(0, 10);
 function monthsBefore(dateStr, n) {
@@ -2707,13 +2773,19 @@ function openKline(stockCode, tradingDate = null) {
 }
 // Change-driven redraws follow the same rule as plotSeries: quiet on incomplete
 // input, and only the newest in-flight request may paint.
-let klineDraw = 0;
-async function plotKline(auto = false) {
-  const draw = ++klineDraw;
-  const code = $("#kline-code").value.trim();
-  const start = $("#kline-start").value, end = $("#kline-end").value;
-  const withMarks = $("#kline-marks").checked;
-  if (!code || !start || !end) { if (!auto) toast("请填写代码与起止日期"); return; }
+async function plotKline(auto = false, view = "kline") {
+  const isCurrent = beginStockChartDraw(view, true);
+  const detail = view === "stock-kline";
+  const chartId = `${view}-chart`;
+  const code = stockChartCode(view);
+  const start = $(`#${view}-start`).value, end = $(`#${view}-end`).value;
+  const withMarks = $(`#${view}-marks`).checked;
+  if (!code || !start || !end) {
+    if (detail) emptyChart(chartId, "请选择起止日期");
+    else if (!auto) toast("请填写代码与起止日期");
+    return;
+  }
+  if (detail) emptyChart(chartId, "正在加载日 K 线…");
   try {
     let bars, trades = [], name = "";
     if (withMarks && state.account) {
@@ -2723,8 +2795,12 @@ async function plotKline(auto = false) {
       const d = await api("/api/kline", { stock_code: code, start, end, source: state.source });
       bars = d.rows; name = d.stock_name;
     }
-    if (draw !== klineDraw) return;
-    if (!bars || bars.length === 0) { toast("ClickHouse 无该股票行情"); return; }
+    if (!isCurrent()) return;
+    if (!bars || bars.length === 0) {
+      if (detail) emptyChart(chartId, "暂无该股票日 K 线");
+      else toast("ClickHouse 无该股票行情");
+      return;
+    }
 
     const dates = bars.map((b) => String(b.ts).slice(0, 10));
     const candle = bars.map((b) => [b.open, b.close, b.low, b.high]);
@@ -2838,7 +2914,7 @@ async function plotKline(auto = false) {
         { scale: true, gridIndex: 1, axisLabel: { show: false }, splitLine: { show: false } },
       ],
       dataZoom: [
-        { type: "inside", xAxisIndex: [0, 1] },
+        { type: "inside", xAxisIndex: [0, 1], zoomOnMouseWheel: !detail },
         { type: "slider", xAxisIndex: [0, 1], height: 18, bottom: 8 },
       ],
       series: [
@@ -2850,20 +2926,17 @@ async function plotKline(auto = false) {
         { name: "成交量", type: "bar", xAxisIndex: 1, yAxisIndex: 1, data: volume, itemStyle: { color: "#4c8dff88" } },
       ],
     };
-    getChart("kline-chart").setOption(opt, true);
-  } catch (e) { if (draw === klineDraw) toast(e.message); }
+    getChart(chartId).setOption(opt, true);
+  } catch (e) {
+    if (!isCurrent()) return;
+    if (detail) emptyChart(chartId, "日 K 线获取失败，请重试");
+    toast(e.message);
+  }
 }
-$("#kline-plot").addEventListener("click", () => plotKline());
-// Same as the 随时间 tab: a date or 显示买卖点 change redraws without 绘制.
-["#kline-start", "#kline-end"].forEach((sel) => {
-  $(sel).addEventListener("change", () => plotKline(true));
-});
-$("#kline-marks").addEventListener("change", () => plotKline(true));
 
 // ---------------------------------------------------------------------------
-// Realtime minute tab — independent minute prices and market volume
+// Realtime minute candles and market volume
 // ---------------------------------------------------------------------------
-let realtimeMinuteData = null, realtimeMinuteDraw = 0;
 function shanghaiTodayISO() {
   return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
 }
@@ -2882,13 +2955,14 @@ function openRealtimeMinute(stockCode) {
   updateBackButtons();
   setTimeout(plotRealtimeMinute, 0);
 }
-function renderRealtimeMinute(payload) {
+function renderRealtimeMinute(payload, view, background) {
+  const chartId = `${view}-chart`;
   const bars = payload.bars || [];
   const last = bars.filter((bar) => bar.close !== null).at(-1);
-  $("#minute-meta").textContent = `${payload.stock_name || ""} ${payload.stock_code} · ${payload.trade_date}` +
+  $(`#${view}-meta`).textContent = `${payload.stock_name || ""} ${payload.stock_code} · ${payload.trade_date}` +
     ` · 开盘 ${fmt(payload.open_price)}` +
     (last ? ` · ${last.ts.slice(11, 16)} 收盘 ${fmt(last.close)} · 较开盘 ${fmt(last.price_change_bps)} bp` : "");
-  if (!bars.length) { emptyChart("minute-chart", "暂无该日实时分钟行情"); return; }
+  if (!bars.length) { emptyChart(chartId, "暂无该日实时分钟行情"); return; }
   const byTime = new Map(bars.map((bar) => [bar.ts.slice(11, 16), bar]));
   const times = [];
   for (const [start, end] of [[9 * 60 + 31, 11 * 60 + 30], [13 * 60 + 1, 15 * 60]]) {
@@ -2898,23 +2972,23 @@ function renderRealtimeMinute(payload) {
   }
   if (byTime.has("09:30")) times.unshift("09:30");
   if (byTime.has("13:00")) times.splice(times.indexOf("13:01"), 0, "13:00");
-  const candles = $("#minute-candles").checked;
-  const priceSeries = candles ? {
+  const priceSeries = {
     name: "分钟 K 线", type: "candlestick",
     data: times.map((ts) => {
       const bar = byTime.get(ts);
-      return bar ? [bar.open, bar.close, bar.low, bar.high].map((value) => value === null ? "-" : value) : ["-", "-", "-", "-"];
+      const prices = bar && [bar.open, bar.close, bar.low, bar.high];
+      return prices?.every((value) => value !== null) ? prices : ["-", "-", "-", "-"];
     }),
     itemStyle: { color: "#ef5350", color0: "#26a69a", borderColor: "#ef5350", borderColor0: "#26a69a" },
-  } : {
-    name: "分钟收盘价", type: "line", showSymbol: false, connectNulls: false,
-    data: times.map((ts) => byTime.get(ts)?.close ?? null), lineStyle: { width: 2, color: "#4c8dff" },
   };
   if (payload.open_price !== null) priceSeries.markLine = {
     silent: true, symbol: "none", data: [{ name: "开盘价", yAxis: payload.open_price }],
     label: { formatter: "开盘 {c}" }, lineStyle: { color: "#9ca3af", type: "dashed" },
   };
-  getChart("minute-chart").setOption({
+  const chart = getChart(chartId);
+  const oldZoom = background ? chart.getOption()?.dataZoom?.[0] : null;
+  const zoom = oldZoom ? { start: oldZoom.start, end: oldZoom.end } : {};
+  chart.setOption({
     animation: false,
     tooltip: {
       trigger: "axis", axisPointer: { type: "cross" },
@@ -2931,11 +3005,14 @@ function renderRealtimeMinute(payload) {
     axisPointer: { link: [{ xAxisIndex: "all" }] },
     grid: [{ left: 75, right: 65, top: 40, height: "59%" }, { left: 75, right: 65, top: "74%", height: "13%" }],
     xAxis: [
-      { type: "category", data: times, boundaryGap: candles, axisLabel: { show: false } },
-      { type: "category", data: times, gridIndex: 1, boundaryGap: candles },
+      { type: "category", data: times, boundaryGap: true, axisLabel: { show: false } },
+      { type: "category", data: times, gridIndex: 1, boundaryGap: true },
     ],
     yAxis: [{ type: "value", scale: true, name: "价格（元）" }, { type: "value", gridIndex: 1, name: "成交量（股）", splitNumber: 2 }],
-    dataZoom: [{ type: "inside", xAxisIndex: [0, 1] }, { type: "slider", xAxisIndex: [0, 1], bottom: 10 }],
+    dataZoom: [
+      { type: "inside", xAxisIndex: [0, 1], zoomOnMouseWheel: view === "minute", ...zoom },
+      { type: "slider", xAxisIndex: [0, 1], bottom: 10, ...zoom },
+    ],
     series: [priceSeries, {
       name: "成交量", type: "bar", xAxisIndex: 1, yAxisIndex: 1,
       data: times.map((ts) => {
@@ -2945,41 +3022,55 @@ function renderRealtimeMinute(payload) {
     }],
   }, true);
 }
-async function plotRealtimeMinute(auto = false) {
-  const draw = ++realtimeMinuteDraw;
-  const code = $("#minute-code").value.trim(), day = $("#minute-date").value;
+const pendingMinuteDraws = new Map();
+async function plotRealtimeMinute(auto = false, view = "minute", background = false) {
+  if (background && pendingMinuteDraws.has(view)) return;
+  const isCurrent = beginStockChartDraw(view);
+  const chartId = `${view}-chart`, meta = $(`#${view}-meta`);
+  const code = stockChartCode(view), day = $(`#${view}-date`).value;
   if (!code || !day) {
-    realtimeMinuteData = null;
-    $("#minute-meta").textContent = "";
-    emptyChart("minute-chart", "请输入股票代码并选择日期");
+    meta.textContent = "";
+    emptyChart(chartId, view === "minute" ? "请输入股票代码并选择日期" : "请选择日期");
     if (!auto) toast("请填写股票代码与日期");
     return;
   }
+  if (!background && view === "stock-minute") {
+    meta.textContent = "";
+    emptyChart(chartId, "正在加载分钟 K 线…");
+  }
+  pendingMinuteDraws.set(view, isCurrent);
   try {
     const payload = await api("/api/realtime/minutes", { stock_code: code, trade_date: day });
-    if (draw !== realtimeMinuteDraw) return;
-    realtimeMinuteData = payload;
-    renderRealtimeMinute(payload);
+    if (isCurrent()) renderRealtimeMinute(payload, view, background);
   } catch (error) {
-    if (draw !== realtimeMinuteDraw) return;
-    realtimeMinuteData = null;
-    $("#minute-meta").textContent = "";
-    emptyChart("minute-chart", "实时分钟行情获取失败");
+    if (!isCurrent()) return;
+    meta.textContent = "";
+    emptyChart(chartId, "实时分钟行情获取失败");
     toast(error.message);
+  } finally {
+    if (pendingMinuteDraws.get(view) === isCurrent) pendingMinuteDraws.delete(view);
   }
 }
 $("#minute-date").value = shanghaiTodayISO();
-$("#minute-refresh").addEventListener("click", () => plotRealtimeMinute());
-["#minute-code", "#minute-date"].forEach((selector) => $(selector).addEventListener("change", () => plotRealtimeMinute(true)));
-$("#minute-candles").addEventListener("change", () => { if (realtimeMinuteData) renderRealtimeMinute(realtimeMinuteData); });
+$("#minute-code").addEventListener("change", () => plotRealtimeMinute(true));
+for (const view of ["minute", "stock-minute"]) {
+  $(`#${view}-refresh`).addEventListener("click", () => plotRealtimeMinute(false, view));
+  $(`#${view}-date`).addEventListener("change", () => plotRealtimeMinute(true, view));
+}
 setInterval(() => {
-  if ($("#tab-minute").classList.contains("active") && $("#minute-auto").checked && $("#minute-code").value.trim()) plotRealtimeMinute(true);
+  if (isStockChartVisible("minute") && $("#minute-auto").checked && stockChartCode("minute")) {
+    plotRealtimeMinute(true, "minute", true);
+  }
+  if (isStockChartVisible("stock-minute") && $("#stock-minute-auto").checked &&
+      $("#stock-minute-date").value === shanghaiTodayISO()) {
+    plotRealtimeMinute(true, "stock-minute", true);
+  }
 }, 15000);
 
 // ---------------------------------------------------------------------------
 // 信号R线 tab — per-stock daily signal rank/score with buy/sell markers
 // ---------------------------------------------------------------------------
-// Jumping from a table name link: always show the latest month (end = today,
+// Opening the standalone view from the stock menu shows the latest month (end = today,
 // start = one month ago), overriding whatever was in the inputs before.
 function openRline(stockCode) {
   captureJumpOrigin();
@@ -2994,19 +3085,33 @@ function openRline(stockCode) {
   updateBackButtons();
   setTimeout(plotRline, 0);
 }
-let rlineDraw = 0;
-async function plotRline(auto = false) {
-  const draw = ++rlineDraw;
-  const code = $("#rline-code").value.trim();
-  const start = $("#rline-start").value, end = $("#rline-end").value;
-  const withMarks = $("#rline-marks").checked;
-  if (!code || !start || !end) { if (!auto) toast("请填写代码与起止日期"); return; }
-  if (!state.account) { if (!auto) toast("请选择账户"); return; }
+async function plotRline(auto = false, view = "rline") {
+  const isCurrent = beginStockChartDraw(view, true);
+  const detail = view === "stock-rline";
+  const chartId = `${view}-chart`;
+  const code = stockChartCode(view);
+  const start = $(`#${view}-start`).value, end = $(`#${view}-end`).value;
+  const withMarks = $(`#${view}-marks`).checked;
+  if (!code || !start || !end) {
+    if (detail) emptyChart(chartId, "请选择起止日期");
+    else if (!auto) toast("请填写代码与起止日期");
+    return;
+  }
+  if (!state.account) {
+    if (detail) emptyChart(chartId, "请选择账户");
+    else if (!auto) toast("请选择账户");
+    return;
+  }
+  if (detail) emptyChart(chartId, "正在加载信号 R 线…");
   try {
     const d = await api("/api/signal_series", { ...accountParams(), stock_code: code, start, end });
-    if (draw !== rlineDraw) return;
+    if (!isCurrent()) return;
     const series = d.series || [], trades = d.trades || [], name = d.stock_name || "";
-    if (series.length === 0) { toast("无该股票信号数据"); return; }
+    if (series.length === 0) {
+      if (detail) emptyChart(chartId, "暂无该股票信号数据");
+      else toast("无该股票信号数据");
+      return;
+    }
 
     const dates = series.map((r) => String(r.date).slice(0, 10));
     const rank = series.map((r) => (r.rank == null ? null : Number(r.rank)));
@@ -3131,7 +3236,7 @@ async function plotRline(auto = false) {
           splitLine: { show: false } },
       ],
       dataZoom: [
-        { type: "inside", xAxisIndex: 0 },
+        { type: "inside", xAxisIndex: 0, zoomOnMouseWheel: !detail },
         { type: "slider", xAxisIndex: 0, height: 18, bottom: 8 },
       ],
       series: [
@@ -3146,14 +3251,21 @@ async function plotRline(auto = false) {
         },
       ],
     };
-    getChart("rline-chart").setOption(opt, true);
-  } catch (e) { if (draw === rlineDraw) toast(e.message); }
+    getChart(chartId).setOption(opt, true);
+  } catch (e) {
+    if (!isCurrent()) return;
+    if (detail) emptyChart(chartId, "信号 R 线获取失败，请重试");
+    toast(e.message);
+  }
 }
-$("#rline-plot").addEventListener("click", () => plotRline());
-["#rline-start", "#rline-end"].forEach((sel) => {
-  $(sel).addEventListener("change", () => plotRline(true));
-});
-$("#rline-marks").addEventListener("change", () => plotRline(true));
+
+for (const [view, plot] of [["kline", plotKline], ["stock-kline", plotKline],
+  ["rline", plotRline], ["stock-rline", plotRline]]) {
+  $(`#${view}-plot`).addEventListener("click", () => plot(false, view));
+  for (const control of ["start", "end", "marks"]) {
+    $(`#${view}-${control}`).addEventListener("change", () => plot(true, view));
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Realtime info tab (实时信息) — live positions from the node's control API
@@ -3216,7 +3328,7 @@ function renderRealtime(positions, asset, classifications = {}) {
   renderTable("#rt-position-table", positions, {
     columns: RT_COLS,
     headers: RT_HEADERS,
-    linkStock: true,       // 证券代码 / 证券名称 → K 线图
+    linkStock: true,
     signCols: RT_SIGN_COLS,
     rateCols: RT_RATE_COLS,
     intCols: RT_INT_COLS,

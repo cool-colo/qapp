@@ -48,8 +48,8 @@
         <button class="nav-item" data-tab="compare">对比</button>
         <button class="nav-item" data-tab="orderexec">委托执行</button>
         <button class="nav-item" data-tab="kline">个股 K 线</button>
-        <button class="nav-item" data-tab="minute">实时分钟线</button>
-        <button class="nav-item" data-tab="rline">信号R线</button>
+        <button class="nav-item" data-tab="minute">实时分钟 K 线</button>
+        <button class="nav-item" data-tab="rline">信号 R 线</button>
         <button class="nav-item" data-tab="changes">变更记录</button>
         <div class="nav-group" data-group="control">
           <button class="nav-item nav-parent" data-tab="control">交易管理</button>
@@ -281,6 +281,45 @@
         </div>
       </section>
 
+      <section id="tab-stock" class="tab-panel" aria-labelledby="stock-title">
+        <div class="subbar">
+          <div class="subbar-controls stock-page-header">
+            <button id="stock-back" type="button" class="back-btn" hidden>← 返回</button>
+            <h2 id="stock-title" tabindex="-1"></h2>
+          </div>
+        </div>
+        <section class="stock-chart-section" aria-labelledby="stock-kline-title">
+          <h3 id="stock-kline-title">日 K 线</h3>
+          <div class="subbar-controls">
+            <label>起 <input type="date" id="stock-kline-start" /></label>
+            <label>止 <input type="date" id="stock-kline-end" /></label>
+            <label class="inline"><input type="checkbox" id="stock-kline-marks" checked /> 显示买卖点</label>
+            <button type="button" id="stock-kline-plot">绘制</button>
+          </div>
+          <div id="stock-kline-chart" class="chart chart-tall"></div>
+        </section>
+        <section class="stock-chart-section" aria-labelledby="stock-minute-title">
+          <h3 id="stock-minute-title">分钟 K 线</h3>
+          <div class="subbar-controls">
+            <label>日期 <input type="date" id="stock-minute-date" /></label>
+            <button type="button" id="stock-minute-refresh">刷新</button>
+            <label class="inline"><input type="checkbox" id="stock-minute-auto" checked /> 当日自动刷新(15s)</label>
+          </div>
+          <div id="stock-minute-meta" class="trade-summary-meta"></div>
+          <div id="stock-minute-chart" class="chart"></div>
+        </section>
+        <section class="stock-chart-section" aria-labelledby="stock-rline-title">
+          <h3 id="stock-rline-title">信号 R 线</h3>
+          <div class="subbar-controls">
+            <label>起 <input type="date" id="stock-rline-start" /></label>
+            <label>止 <input type="date" id="stock-rline-end" /></label>
+            <label class="inline"><input type="checkbox" id="stock-rline-marks" checked /> 显示买卖点</label>
+            <button type="button" id="stock-rline-plot">绘制</button>
+          </div>
+          <div id="stock-rline-chart" class="chart"></div>
+        </section>
+      </section>
+
       <!-- ============ K-line tab ============ -->
       <section id="tab-kline" class="tab-panel">
         <div class="subbar">
@@ -302,7 +341,6 @@
             <button id="minute-back" class="back-btn" hidden>← 返回</button>
             <label>股票代码 <input type="text" id="minute-code" placeholder="000001.SZ" /></label>
             <label>日期 <input type="date" id="minute-date" /></label>
-            <label class="inline"><input type="checkbox" id="minute-candles" /> 分钟 K 线</label>
             <button id="minute-refresh">刷新</button>
             <label class="inline"><input type="checkbox" id="minute-auto" checked /> 自动刷新(15s)</label>
           </div>
