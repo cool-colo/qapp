@@ -2161,9 +2161,7 @@ class TargetQuantityStrategy(TargetStateOwner, Strategy):
 
     def _within_auction_submit_time(self) -> bool:
         now = pd.Timestamp(self.clock.utc_now()).tz_convert(self.config.timezone_name).time()
-        return (self.config.auction_enabled
-                and auction_time(self.config.auction_execution_time) <= now
-                < auction_time(self.config.auction_submit_cutoff))
+        return self.config.auction_enabled and now < auction_time(self.config.auction_submit_cutoff)
 
     def submit_order(self, order, position_id=None, client_id=None, params=None) -> None:
         with self._trading_action_lock:

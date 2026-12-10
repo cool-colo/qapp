@@ -2170,28 +2170,46 @@ function oeTime(value) {
   const millis = Date.parse(text);
   return Number.isFinite(millis) ? millis : null;
 }
-function orderExecutionPrice(value) {
+function validPrice(value) {
   const price = Number(value);
   return Number.isFinite(price) && price > 0 ? price : null;
 }
-function orderExecutionPriceChange(price, previous) {
+function relativePriceChange(price, previous) {
   return price !== null && previous != null ? (price - previous) / previous : null;
+}
+function minuteCloseChanges(bars) {
+  const minutes = bars.map((bar) => ({ ts: bar.ts, time: oeTime(bar.ts), close: validPrice(bar.close) }));
+  const closes = new Map(minutes.map(({ time, close }) => [time, close]));
+  return new Map(minutes.map(({ ts, time, close }) => {
+    const change = time === null ? null
+      : relativePriceChange(close, closes.get(time - 60_000));
+    return [ts, change];
+  }));
+}
+function minuteCandleColor(change) {
+  return change > 0 ? "#ef5350" : change < 0 ? "#26a69a" : "#8a94a8";
+}
+function minuteCloseChangeTooltip(change) {
+  const label = "较前一分钟涨跌幅";
+  if (change == null) return `${label} —`;
+  const cls = change > 0 ? "pos" : change < 0 ? "neg" : "";
+  return `${label} <span class="${cls}">${change > 0 ? "+" : ""}${pct(change)}</span>`;
 }
 function orderExecutionTickPrices(ticks) {
   let previous = null;
   return ticks.flatMap((row) => {
     const time = oeTime(row.ts);
     if (time === null) return [];
-    const price = orderExecutionPrice(row.last);
-    const ask = orderExecutionPrice(row.a1);
-    const bid = orderExecutionPrice(row.b1);
+    const price = validPrice(row.last);
+    const ask = validPrice(row.a1);
+    const bid = validPrice(row.b1);
     const tick = {
       time, timestamp: row.ts, price, ask, bid,
       gap: previous ? (time - previous.time) / 1000 : null,
       changes: {
-        price: orderExecutionPriceChange(price, previous?.price),
-        ask: orderExecutionPriceChange(ask, previous?.ask),
-        bid: orderExecutionPriceChange(bid, previous?.bid),
+        price: relativePriceChange(price, previous?.price),
+        ask: relativePriceChange(ask, previous?.ask),
+        bid: relativePriceChange(bid, previous?.bid),
       },
     };
     previous = tick;
@@ -2340,6 +2358,7 @@ function oeStatusColor(status) {
 function minuteCandleSeries(rows) {
   const candles = rows.filter((row) =>
     oeTime(row.ts) !== null && [row.open, row.close, row.low, row.high].every((value) => Number.isFinite(Number(value))));
+  const changes = minuteCloseChanges(rows);
   return {
     name: "分钟K线", type: "custom", silent: false,
     data: candles.map((row) => [oeTime(row.ts), row.open, row.close, row.low, row.high]),
@@ -2353,7 +2372,7 @@ function minuteCandleSeries(rows) {
       const lowY = api.coord([timestamp, low])[1];
       const highY = api.coord([timestamp, high])[1];
       const width = Math.max(2, Math.min(9, Math.abs(api.size([60000, 0])[0]) * 0.65));
-      const color = close >= open ? "#ef5350" : "#26a69a";
+      const color = minuteCandleColor(changes.get(candles[params.dataIndex].ts));
       return {
         type: "group", children: [
           { type: "line", shape: { x1: x, y1: highY, x2: x, y2: lowY }, style: { stroke: color, lineWidth: 1 } },
@@ -2364,7 +2383,12 @@ function minuteCandleSeries(rows) {
         ],
       };
     },
-    tooltip: { valueFormatter: (value) => fmt(value) },
+    tooltip: { formatter: ({ dataIndex }) => {
+      const bar = candles[dataIndex];
+      return `<b>分钟K线</b> · ${escapeHtml(bar.ts)}` +
+        `<br>开 ${fmt(bar.open)} · 高 ${fmt(bar.high)} · 低 ${fmt(bar.low)} · 收 ${fmt(bar.close)}` +
+        `<br>${minuteCloseChangeTooltip(changes.get(bar.ts))}`;
+    } },
   };
 }
 function orderExecutionQuoteTooltip(ticks, time) {
@@ -2378,7 +2402,7 @@ function oeSideLabel(side) {
 function orderLineSeries(row, source, rangeEnd, ticks) {
   const local = source === "local";
   const start = oeOrderStart(row, local);
-  const price = orderExecutionPrice(row.limit_price);
+  const price = validPrice(row.limit_price);
   if (!start || price === null) return null;
   const end = Math.max(start.time, local ? oeOrderEnd(row, rangeEnd) : rangeEnd);
   const sourceLabel = local ? "本地" : "券商";
@@ -2421,7 +2445,7 @@ function tradeSeries(rows, source, ticks) {
   const fills = new Map();
   for (const row of rows) {
     const time = oeTime(row.trade_time || row.write_time);
-    const price = orderExecutionPrice(row.price);
+    const price = validPrice(row.price);
     if (time === null || price === null) continue;
     const key = `${time}/${price}`;
     if (!fills.has(key)) fills.set(key, { value: [time, price], trades: [] });
@@ -2964,6 +2988,7 @@ function renderRealtimeMinute(payload, view, background) {
     (last ? ` · ${last.ts.slice(11, 16)} 收盘 ${fmt(last.close)} · 较开盘 ${fmt(last.price_change_bps)} bp` : "");
   if (!bars.length) { emptyChart(chartId, "暂无该日实时分钟行情"); return; }
   const byTime = new Map(bars.map((bar) => [bar.ts.slice(11, 16), bar]));
+  const changes = minuteCloseChanges(bars);
   const times = [];
   for (const [start, end] of [[9 * 60 + 31, 11 * 60 + 30], [13 * 60 + 1, 15 * 60]]) {
     for (let minute = start; minute <= end; minute++) {
@@ -2977,9 +3002,12 @@ function renderRealtimeMinute(payload, view, background) {
     data: times.map((ts) => {
       const bar = byTime.get(ts);
       const prices = bar && [bar.open, bar.close, bar.low, bar.high];
-      return prices?.every((value) => value !== null) ? prices : ["-", "-", "-", "-"];
+      if (!prices?.every((value) => value !== null)) return ["-", "-", "-", "-"];
+      const color = minuteCandleColor(changes.get(bar.ts));
+      return { value: prices, itemStyle: {
+        color, color0: color, borderColor: color, borderColor0: color, borderColorDoji: color,
+      } };
     }),
-    itemStyle: { color: "#ef5350", color0: "#26a69a", borderColor: "#ef5350", borderColor0: "#26a69a" },
   };
   if (payload.open_price !== null) priceSeries.markLine = {
     silent: true, symbol: "none", data: [{ name: "开盘价", yAxis: payload.open_price }],
@@ -2998,6 +3026,7 @@ function renderRealtimeMinute(payload, view, background) {
         if (!bar) return `${ts}<br>暂无分钟行情`;
         return `${escapeHtml(payload.stock_name || payload.stock_code)} · ${payload.trade_date} ${ts}` +
           `<br>开 ${fmt(bar.open)} · 高 ${fmt(bar.high)} · 低 ${fmt(bar.low)} · 收 ${fmt(bar.close)}` +
+          `<br>${minuteCloseChangeTooltip(changes.get(bar.ts))}` +
           `<br>较当日开盘 ${fmt(bar.price_change_bps)} bp` +
           `<br>成交量 ${fmt(bar.volume)} 股 · 成交额 ${fmt(bar.total_turnover)} 元`;
       },
@@ -3017,7 +3046,8 @@ function renderRealtimeMinute(payload, view, background) {
       name: "成交量", type: "bar", xAxisIndex: 1, yAxisIndex: 1,
       data: times.map((ts) => {
         const bar = byTime.get(ts);
-        return { value: bar?.volume ?? null, itemStyle: { color: bar && bar.close >= bar.open ? "#ef535088" : "#26a69a88" } };
+        const color = minuteCandleColor(changes.get(bar?.ts));
+        return { value: bar?.volume ?? null, itemStyle: { color: `${color}88` } };
       }),
     }],
   }, true);

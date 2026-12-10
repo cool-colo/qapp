@@ -124,11 +124,11 @@ class AuctionCleanupPolicyTest(unittest.TestCase):
         self.assertLess(submitted[A], timestamp("2026-07-08 09:25:00"))
         self.assertFalse([r for r in records if r.reason == "auction_execution_price_pending"])
 
-    def test_default_submission_window_includes_start_and_excludes_cutoff(self):
+    def test_submission_check_allows_early_timer_and_excludes_cutoff(self):
         engine, strategy, _, _ = replay_fixture(transform_config=lambda c: config_replace(c,
             auction_execution_time="09:24:58", auction_submit_cutoff="09:25:00"))
         try:
-            for clock_time, allowed in (("09:24:57.999999999", False),
+            for clock_time, allowed in (("09:24:57.999999999", True),
                                         ("09:24:58", True),
                                         ("09:24:59.999999999", True),
                                         ("09:25:00", False),
