@@ -25,7 +25,9 @@ from nautilus_trader.config import LoggingConfig
 from nautilus_trader.config import RiskEngineConfig
 from nautilus_trader.model.data import Bar, BarType
 from nautilus_trader.model.currencies import CNY
-from nautilus_trader.model.enums import AccountType, OmsType, OrderSide, BookType
+from nautilus_trader.core.uuid import UUID4
+from nautilus_trader.model.enums import AccountType, OmsType, OrderSide, BookType, OrderStatus
+from nautilus_trader.model.events import OrderDenied
 from nautilus_trader.model.identifiers import TraderId, Venue
 from nautilus_trader.model.objects import Money
 
@@ -417,7 +419,7 @@ class OpeningAuctionTest(unittest.TestCase):
         finally:
             engine.dispose()
 
-    def test_execution_refresh_reprices_sells_and_preserves_the_buy_quota(self):
+    def test_execution_refresh_reprices_sells_and_uses_projected_exposure(self):
         def change_second_day_execution_prices(rows):
             prices = {"000001.SZ": 10.2, "000003.SZ": 10.1}
             return [replace(row, bid_price=prices[row.symbol], ask_price=prices[row.symbol])
@@ -431,16 +433,14 @@ class OpeningAuctionTest(unittest.TestCase):
         try:
             engine.run()
             sells = [order for order in engine.cache.orders() if order.side == OrderSide.SELL]
-            self.assertEqual(len(sells), 1)
-            self.assertEqual(str(sells[0].instrument_id), "000001.SZ.QMT")
-            self.assertEqual(float(sells[0].price), 10.15)
-            self.assertEqual(int(sells[0].quantity), 900)
+            orders = {str(order.instrument_id): order for order in sells}
+            self.assertEqual({key: int(order.quantity) for key, order in orders.items()},
+                             {"000001.SZ.QMT": 1000, "000002.SZ.QMT": 500})
+            self.assertEqual(float(orders["000001.SZ.QMT"].price), 10.15)
             self.assertEqual(strategy.auction_reference("000001.SZ.QMT").price, 10.2)
             self.assertEqual(auction_contexts(strategy)[date(2026, 7, 9)].instruments[
                              "000001.SZ.QMT"].price, 10)
             self.assertEqual(len(planner.requests), 2)
-            self.assertLessEqual(strategy._auction_sell_committed_cost,
-                                 strategy._auction_buy_committed_notional)
         finally:
             engine.dispose()
 
@@ -511,21 +511,22 @@ class OpeningAuctionTest(unittest.TestCase):
         finally:
             engine.dispose()
 
-    def test_no_auction_buys_means_no_auction_sells(self):
+    def test_exit_can_sell_without_auction_buys(self):
         engine, strategy, planner, model = replay_fixture(continuous=True, second_day_exit=True,
                                                         starting_cash=25000)
         try:
             engine.run()
             sells = [order for order in engine.cache.orders() if order.side == OrderSide.SELL]
-            self.assertEqual(sells, [])
+            self.assertEqual({str(o.instrument_id): int(o.quantity) for o in sells},
+                             {"000001.SZ.QMT": 1000, "000002.SZ.QMT": 500})
+            self.assertTrue(all("opening_auction" in (o.tags or []) for o in sells))
             self.assertEqual(len(planner.requests), 2)
             self.assertEqual(sum(h.quantity for h in planner.requests[-1].current_holdings), 1500)
             self.assertEqual(strategy._auction_buy_committed_notional, 0)
-            self.assertEqual(strategy._auction_sell_committed_cost, 0)
         finally:
             engine.dispose()
 
-    def test_auction_sells_use_submitted_buy_notional_and_worst_holding_rank(self):
+    def test_auction_sells_complete_whole_targets_in_worst_holding_rank_order(self):
         engine, strategy, planner, model = replay_fixture(
             continuous=True, second_day_rotate=True, starting_cash=45000,
             auction_min_buy_notional=10000)
@@ -535,23 +536,25 @@ class OpeningAuctionTest(unittest.TestCase):
             venue_sellable.assert_not_called()
             sells = [o for o in engine.cache.orders() if o.side == OrderSide.SELL]
             self.assertEqual({str(o.instrument_id): int(o.quantity) for o in sells},
-                             {"000001.SZ.QMT": 1000})
+                             {"000001.SZ.QMT": 1000, "000002.SZ.QMT": 500})
             self.assertTrue(all("opening_auction" in o.tags for o in sells))
             self.assertTrue(all(o.filled_qty == 100 for o in sells))
             self.assertEqual(strategy._auction_buy_committed_notional, Decimal(10050))
-            self.assertEqual(strategy._auction_sell_committed_cost, Decimal(9955))
+            self.assertGreater(sum(o.quantity.as_decimal() * o.price.as_decimal() for o in sells),
+                               strategy._auction_buy_committed_notional)
             self.assertGreater(strategy._auction_budget, Decimal(20000))
-            self.assertLessEqual(strategy._auction_sell_committed_cost,
-                                 strategy._auction_buy_committed_notional)
             self.assertEqual(len(planner.requests), 2)
             self.assertEqual(sum(h.quantity for h in planner.requests[-1].current_holdings), 1500)
             sell_events = [e for e in strategy.order_events if e.side == "sell" and e.status == "submitted"]
+            self.assertEqual([e.instrument_id for e in sell_events], ["000001.SZ.QMT", "000002.SZ.QMT"])
             self.assertEqual(sell_events[0].extra["intent_context"]["sellable_source"],
                              "auction_starting_position")
+            self.assertGreater(sell_events[-1].extra["intent_context"]["auction_projected_ratio"],
+                               sell_events[-1].extra["intent_context"]["auction_ratio_without_buy_fills"])
         finally:
             engine.dispose()
 
-    def test_no_affordable_auction_buys_also_suppresses_sells(self):
+    def test_no_affordable_auction_buys_still_allows_safe_whole_sell(self):
         engine, strategy, planner, model = replay_fixture(
             continuous=True, second_day_rotate=True, starting_cash=21000,
             auction_min_buy_notional=10000)
@@ -559,12 +562,39 @@ class OpeningAuctionTest(unittest.TestCase):
             engine.run()
             self.assertEqual(len(planner.requests), 2)
             self.assertTrue(planner.requests[-1].current_holdings)
-            self.assertFalse(any(o.side == OrderSide.SELL for o in engine.cache.orders()))
+            sells = [o for o in engine.cache.orders() if o.side == OrderSide.SELL]
+            self.assertEqual([(str(o.instrument_id), int(o.quantity)) for o in sells],
+                             [("000001.SZ.QMT", 1000)])
             self.assertEqual(strategy._auction_buy_committed_notional, 0)
-            self.assertEqual(strategy._auction_sell_committed_cost, 0)
             self.assertTrue(any(e.instrument_id == "000003.SZ.QMT"
                                 and e.reason == "insufficient_budget"
                                 for e in strategy.order_events))
+        finally:
+            engine.dispose()
+
+    def test_denied_auction_buy_does_not_create_sell_room(self):
+        engine, strategy, _, _ = replay_fixture(
+            continuous=True, second_day_rotate=True, starting_cash=45000)
+        original_submit = strategy.submit_order
+
+        def deny_rotation_buy(order, *args, **kwargs):
+            if order.side == OrderSide.BUY and str(order.instrument_id) == "000003.SZ.QMT":
+                strategy.cache.add_order(order)
+                order.apply(OrderDenied(order.trader_id, order.strategy_id, order.instrument_id,
+                                        order.client_order_id, "test denial", UUID4(), order.ts_init))
+            else:
+                original_submit(order, *args, **kwargs)
+
+        try:
+            with patch.object(strategy, "submit_order", side_effect=deny_rotation_buy):
+                engine.run()
+            sells = [o for o in engine.cache.orders() if o.side == OrderSide.SELL]
+            self.assertEqual([(str(o.instrument_id), int(o.quantity)) for o in sells],
+                             [("000001.SZ.QMT", 1000)])
+            self.assertTrue(any(o.status == OrderStatus.DENIED for o in engine.cache.orders()))
+            submitted = next(e.extra["intent_context"] for e in strategy.order_events
+                             if e.side == "sell" and e.status == "submitted")
+            self.assertEqual(submitted["auction_projected_ratio"], submitted["auction_ratio_without_buy_fills"])
         finally:
             engine.dispose()
 
@@ -578,13 +608,11 @@ class OpeningAuctionTest(unittest.TestCase):
             engine.run()
             sells = sorted((o for o in engine.cache.orders() if o.side == OrderSide.SELL),
                            key=lambda o: str(o.client_order_id))
-            self.assertEqual([int(o.quantity) for o in sells], [600, 400])
-            self.assertEqual(strategy._auction_sell_committed_cost, Decimal(9960))
-            self.assertLessEqual(strategy._auction_sell_committed_cost,
-                                 strategy._auction_buy_committed_notional)
+            self.assertEqual([int(o.quantity) for o in sells], [600, 400, 500])
             submitted = [e.extra["intent_context"] for e in strategy.order_events
                          if e.side == "sell" and e.status == "submitted"]
-            self.assertEqual([e["open_sell_qty"] for e in submitted], [Decimal(0), Decimal(600)])
+            self.assertEqual([e["open_sell_qty"] for e in submitted], [Decimal(0), Decimal(600), Decimal(0)])
+            self.assertEqual([e["auction_estimated_commission"] for e in submitted], [Decimal(5)] * 3)
         finally:
             engine.dispose()
 

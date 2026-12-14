@@ -16,7 +16,7 @@ class AuctionExecutionTask(BusinessTask):
         if prepared.state != RunState.SUCCEEDED:
             return prepared
         with self.bridge.operations():
-            host.execute_opening_auction()
+            host.execute_opening_auction(self.bridge.config.exposure.tolerance)
         if host.opening_auction_orders_accepted():
             return Decision(RunState.SUCCEEDED, 'auction_orders_accepted', prepared.evidence)
         return Decision(RunState.RUNNING, 'auction_orders_tracked', prepared.evidence)

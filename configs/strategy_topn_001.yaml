@@ -102,6 +102,7 @@ auction_participation_bps: [300, 100, 70, 20]
 auction_commission_rate: 0.000085  # 万 0.85, both buys and sells
 auction_minimum_fee: 5.0
 auction_min_buy_notional: 10000  # Partial auction BUY must exceed this; whole small targets allowed; 0 disables.
+auction_min_partial_sell_notional: 10000  # Applies to both parts of a discretionary sell split.
 
 # --- Full-tick snapshot ---
 full_tick_refresh_secs: 1.0

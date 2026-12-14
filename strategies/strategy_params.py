@@ -125,6 +125,7 @@ class StrategyParams:
     auction_commission_rate: float = 0.000085
     auction_minimum_fee: float = 5.0
     auction_min_buy_notional: Decimal = Decimal("10000")
+    auction_min_partial_sell_notional: Decimal = Decimal("10000")
 
     # Full-tick snapshot
     full_tick_refresh_secs: float = 1.0
@@ -290,6 +291,7 @@ class StrategyParams:
             "order_slice_notional",
             "continuous_buy_min_notional",
             "auction_min_buy_notional",
+            "auction_min_partial_sell_notional",
             "initial_cash",
             "partial_fill_notional_threshold",
             "small_leaves_notional_threshold",

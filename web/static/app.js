@@ -186,24 +186,61 @@ function accountParams() {
 // ---------------------------------------------------------------------------
 // Bootstrapping
 // ---------------------------------------------------------------------------
+const SELECTION_STORE_KEY = "dashboard.selection";
+let accountsRequest = 0;
+
+function savedSelection() {
+  try {
+    return JSON.parse(sessionStorage.getItem(SELECTION_STORE_KEY) || "null");
+  } catch (e) { return null; }
+}
+
+function saveSelection() {
+  try {
+    sessionStorage.setItem(SELECTION_STORE_KEY, JSON.stringify({
+      source: state.source,
+      account: state.account ? accountKey(state.account) : null,
+    }));
+  } catch (e) { /* storage may be unavailable */ }
+}
+
 async function initSources() {
   const [{ sources }, cfg] = await Promise.all([api("/api/sources"), api("/api/config")]);
   state.sellEnabled = !!cfg.sell_enabled;
   state.pinRequired = !!cfg.pin_required;
   setSellAllEnabled(state.sellEnabled);
   const sel = $("#sel-source");
-  sel.innerHTML = sources.map((s) => `<option>${s}</option>`).join("");
-  state.source = sources[0];
-  sel.addEventListener("change", async () => { state.source = sel.value; await loadAccounts(); });
-  await loadAccounts();
+  sel.replaceChildren(...sources.map((source) => new Option(source, source)));
+  const saved = savedSelection();
+  state.source = sources.includes(saved?.source) ? saved.source : sources[0];
+  if (!state.source) return;
+  sel.value = state.source;
+  sel.addEventListener("change", () => {
+    state.source = sel.value;
+    state.account = null;
+    state.accounts = [];
+    $("#sel-account").replaceChildren();
+    saveSelection();
+    loadAccounts().catch((e) => toast(e.message));
+  });
+  await loadAccounts(saved?.source === state.source ? saved.account : null);
 }
 
-async function loadAccounts() {
-  const { accounts } = await api("/api/accounts", { source: state.source });
+async function loadAccounts(preferredAccount = null) {
+  const request = ++accountsRequest;
+  let accounts;
+  try {
+    ({ accounts } = await api("/api/accounts", { source: state.source }));
+  } catch (e) {
+    if (request === accountsRequest) throw e;
+    return;
+  }
+  if (request !== accountsRequest) return;
   state.accounts = accounts;
   const sel = $("#sel-account");
-  sel.innerHTML = accounts.map((a) => `<option value="${accountKey(a)}">${accountLabel(a)}</option>`).join("");
-  state.account = accounts[0] || null;
+  sel.replaceChildren(...accounts.map((a) => new Option(accountLabel(a), accountKey(a))));
+  state.account = accounts.find((a) => accountKey(a) === preferredAccount) || accounts[0] || null;
+  if (state.account) sel.value = accountKey(state.account);
   sel.onchange = () => {
     state.account = state.accounts.find((a) => accountKey(a) === sel.value);
     onAccountChanged();
@@ -212,6 +249,7 @@ async function loadAccounts() {
 }
 
 function onAccountChanged() {
+  saveSelection();
   invalidateSchedulerAccount();
   if (orderExecutionFocus && (!state.account || orderExecutionFocus.scope !== JSON.stringify(accountParams()))) {
     orderExecutionDraw += 1;
@@ -264,22 +302,27 @@ function refreshActiveTab() {
 // ---------------------------------------------------------------------------
 // Sidebar nav + snapshot sub-tabs
 // ---------------------------------------------------------------------------
-// Select a sidebar nav item: set the visual active/open state and the right
-// sub-panel. When `load` is true (a real user click) it also (re)fetches the
-// tab's data and remembers the choice so a page refresh stays on this page.
-// On restore (`load` false) the account-change flow does the fetching, so we
-// only apply the visual state and skip the extra load.
 const NAV_STORE_KEY = "dashboard.activeNav";
 
-function saveActiveNav(btn) {
+function saveActiveNav(nav, rememberDefault = false) {
+  const value = JSON.stringify(nav);
   try {
-    localStorage.setItem(
-      NAV_STORE_KEY,
-      JSON.stringify({ tab: btn.dataset.tab, sub: btn.dataset.sub || null }),
-    );
-  } catch (e) { /* storage may be unavailable; persistence is best-effort */ }
+    sessionStorage.setItem(NAV_STORE_KEY, value);
+  } catch (e) { /* storage may be unavailable */ }
+  if (rememberDefault) {
+    try {
+      localStorage.setItem(NAV_STORE_KEY, value);
+    } catch (e) { /* storage may be unavailable */ }
+  }
 }
 
+function saveSidebarPage(btn, rememberDefault) {
+  const { tab, sub } = btn.dataset;
+  const snapshotSub = tab === "snapshot" ? $("#tab-snapshot .subtab.active").dataset.sub : null;
+  saveActiveNav({ tab, sub: sub || null, snapshotSub }, rememberDefault);
+}
+
+// Restore the visual state before the account-change flow loads page data.
 function activateNavItem(btn, { load = true, preserveJump = false } = {}) {
   // A sidebar click ends any jump: drop the remembered origin so the chart
   // tabs' 返回 button doesn't point somewhere stale. (goBackFromChart clears it
@@ -303,8 +346,8 @@ function activateNavItem(btn, { load = true, preserveJump = false } = {}) {
   if (tab === "realtime") showRealtimeSub(btn.dataset.sub || "positions");
   if (tab === "stratinfo") showStratInfoSub(btn.dataset.sub || "signals");
   if (tab === "control") showControlSub(btn.dataset.sub || "control");
-  if (tab === "dqc") showDqcSub(btn.dataset.sub || "systematic");
-  saveActiveNav(btn);
+  if (tab === "dqc") showDqcSub(btn.dataset.sub || "systematic", load);
+  saveSidebarPage(btn, load);
   if (load) {
     if (tab === "snapshot" && $("#snap-trade-loss.active")) loadSnapshotLossDates();
     else if (tab === "report") loadReport();
@@ -325,20 +368,28 @@ $$(".nav-item").forEach((btn) => {
   btn.addEventListener("click", () => activateNavItem(btn));
 });
 
-// Restore the last-visited page from a previous session so a refresh stays put
-// instead of snapping back to 实时信息. Applies only the visual state; the
-// account-change flow (refreshActiveTab) does the actual data fetch. Falls back
-// to the default active nav if nothing valid is stored.
 function restoreActiveNav() {
-  let saved;
+  let saved = null;
   try {
-    saved = JSON.parse(localStorage.getItem(NAV_STORE_KEY) || "null");
-  } catch (e) { saved = null; }
-  if (!saved || !saved.tab) return;
+    saved = JSON.parse(sessionStorage.getItem(NAV_STORE_KEY) || "null");
+  } catch (e) { /* storage may be unavailable */ }
+  if (!saved) {
+    try {
+      saved = JSON.parse(localStorage.getItem(NAV_STORE_KEY) || "null");
+    } catch (e) { /* storage may be unavailable */ }
+  }
+  if (saved?.tab === "stock" && saved.code && /^\d{4}-\d{2}-\d{2}$/.test(saved.day)) {
+    showStockDetail(saved.code, saved.day, saved.name);
+    return;
+  }
   const btn = $$(".nav-item").find(
-    (b) => b.dataset.tab === saved.tab && (b.dataset.sub || null) === (saved.sub || null),
-  );
-  if (btn) activateNavItem(btn, { load: false });
+    (b) => b.dataset.tab === saved?.tab && (b.dataset.sub || null) === (saved.sub || null),
+  ) || $(".nav-item.active");
+  if (btn.dataset.tab === "snapshot") {
+    const snapshotBtn = $$("#tab-snapshot .subtab").find((b) => b.dataset.sub === saved?.snapshotSub);
+    if (snapshotBtn) showSnapshotSub(snapshotBtn);
+  }
+  activateNavItem(btn, { load: false });
 }
 
 // Toggle between the 实时信息 sub-panels.
@@ -356,25 +407,30 @@ function showControlSub(sub) {
 }
 
 // Toggle between 系统 DQC (#dqc-systematic) and 发布校验 (#dqc-validation).
-function showDqcSub(sub) {
+function showDqcSub(sub, load) {
   $$(".dqc-sub-panel").forEach((p) => p.classList.remove("active"));
   const target = $(`#dqc-${sub}`);
   if (target) target.classList.add("active");
   // The validation sub-panel loads lazily on first show; loadDqc drives the rest.
-  if (sub === "validation") loadValidation();
+  if (load && sub === "validation") loadValidation();
   setTimeout(resizeCharts, 0);
+}
+
+function showSnapshotSub(btn) {
+  $$(".subtab").forEach((b) => b.classList.remove("active"));
+  $$(".sub-panel").forEach((p) => p.classList.remove("active"));
+  btn.classList.add("active");
+  $(`#snap-${btn.dataset.sub}`).classList.add("active");
+  const showLoss = btn.dataset.sub === "trade-loss";
+  $("#snap-controls").hidden = showLoss;
+  $("#snap-loss-date-controls").hidden = !showLoss;
 }
 
 $$(".subtab").forEach((btn) => {
   btn.addEventListener("click", () => {
-    $$(".subtab").forEach((b) => b.classList.remove("active"));
-    $$(".sub-panel").forEach((p) => p.classList.remove("active"));
-    btn.classList.add("active");
-    $(`#snap-${btn.dataset.sub}`).classList.add("active");
-    const showLoss = btn.dataset.sub === "trade-loss";
-    $("#snap-controls").hidden = showLoss;
-    $("#snap-loss-date-controls").hidden = !showLoss;
-    if (showLoss) loadSnapshotLossDates();
+    showSnapshotSub(btn);
+    saveSidebarPage($('.nav-item[data-tab="snapshot"]'), true);
+    if (btn.dataset.sub === "trade-loss") loadSnapshotLossDates();
     setTimeout(resizeCharts, 0);
   });
 });
@@ -878,8 +934,10 @@ function openFilterPopup(th, col, state, opts, draw) {
 // Snapshot tab
 // ---------------------------------------------------------------------------
 async function loadSnapshotDates() {
+  const { source, account } = state;
   try {
     const { dates } = await api("/api/dates", { ...accountParams(), table: "live_asset_snapshot" });
+    if (source !== state.source || account !== state.account) return;
     const sel = $("#snap-date");
     sel.innerHTML = dates.map((d) => `<option>${d}</option>`).join("");
     if (dates.length) loadSnapshot(); else renderEmptySnapshot();
@@ -893,7 +951,7 @@ function renderEmptySnapshot() {
 async function loadSnapshot() {
   const date = $("#snap-date").value;
   const phase = $("#snap-phase").value;
-  if (!date) return;
+  if (!date || !state.account) return;
   const base = accountParams();
   try {
     const [asset, pos, tgt, orders, trades] = await Promise.all([
@@ -2737,14 +2795,7 @@ function loadStockCharts() {
   plotRline(true, "stock-rline");
 }
 
-document.addEventListener("click", (event) => {
-  const link = event.target.closest?.("a.stock-name-link");
-  if (!link) return;
-  event.preventDefault();
-  captureJumpOrigin(link);
-  const { code, stockDate } = link.dataset;
-  const day = stockDate || shanghaiTodayISO();
-  const name = link.textContent.trim();
+function showStockDetail(code, day, name) {
   stockDetailTab.dataset.code = code;
   $("#stock-title").textContent = name && name !== code ? `${name} · ${code}` : code;
   $("#stock-kline-start").value = stockDetailStartDate(day, 6);
@@ -2756,6 +2807,16 @@ document.addEventListener("click", (event) => {
   $$(".nav-item.active, .tab-panel.active").forEach((active) => active.classList.remove("active"));
   stockDetailTab.classList.add("active");
   updateBackButtons();
+  saveActiveNav({ tab: "stock", code, day, name });
+}
+
+document.addEventListener("click", (event) => {
+  const link = event.target.closest?.("a.stock-name-link");
+  if (!link) return;
+  event.preventDefault();
+  captureJumpOrigin(link);
+  const { code, stockDate } = link.dataset;
+  showStockDetail(code, stockDate || shanghaiTodayISO(), link.textContent.trim());
   window.scrollTo(0, 0);
   $("#stock-title").focus({ preventScroll: true });
   loadStockCharts();
@@ -2787,12 +2848,7 @@ function openKline(stockCode, tradingDate = null) {
   } else {
     defaultKlineRange();
   }
-  $$(".nav-group").forEach((g) => g.classList.remove("open"));
-  $$(".nav-item").forEach((b) => b.classList.remove("active"));
-  $$(".tab-panel").forEach((p) => p.classList.remove("active"));
-  document.querySelector('.nav-item[data-tab="kline"]').classList.add("active");
-  $("#tab-kline").classList.add("active");
-  updateBackButtons();
+  activateNavItem($('.nav-item[data-tab="kline"]'), { load: false, preserveJump: true });
   setTimeout(plotKline, 0);
 }
 // Change-driven redraws follow the same rule as plotSeries: quiet on incomplete
@@ -2971,12 +3027,7 @@ function openRealtimeMinute(stockCode) {
   captureJumpOrigin();
   $("#minute-code").value = stockCode;
   $("#minute-date").value = shanghaiTodayISO();
-  $$(".nav-group").forEach((group) => group.classList.remove("open"));
-  $$(".nav-item").forEach((button) => button.classList.remove("active"));
-  $$(".tab-panel").forEach((panel) => panel.classList.remove("active"));
-  document.querySelector('.nav-item[data-tab="minute"]').classList.add("active");
-  $("#tab-minute").classList.add("active");
-  updateBackButtons();
+  activateNavItem($('.nav-item[data-tab="minute"]'), { load: false, preserveJump: true });
   setTimeout(plotRealtimeMinute, 0);
 }
 function renderRealtimeMinute(payload, view, background) {
@@ -3107,12 +3158,7 @@ function openRline(stockCode) {
   $("#rline-code").value = stockCode;
   $("#rline-end").value = iso(new Date());
   $("#rline-start").value = monthsBefore(null, 1);
-  $$(".nav-group").forEach((g) => g.classList.remove("open"));
-  $$(".nav-item").forEach((b) => b.classList.remove("active"));
-  $$(".tab-panel").forEach((p) => p.classList.remove("active"));
-  document.querySelector('.nav-item[data-tab="rline"]').classList.add("active");
-  $("#tab-rline").classList.add("active");
-  updateBackButtons();
+  activateNavItem($('.nav-item[data-tab="rline"]'), { load: false, preserveJump: true });
   setTimeout(plotRline, 0);
 }
 async function plotRline(auto = false, view = "rline") {

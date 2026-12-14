@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import unittest
+from dataclasses import replace
 from decimal import Decimal
 
 from nautilus_trader.adapters.qmt.common import parse_equity
 from nautilus_trader.model.enums import OrderSide
 
 from strategies.order_splitter import AuctionOrderSplitter, NotionalOrderSplitter
+from strategies.order_splitter.auction_order_splitter import AuctionSellAllocator, AuctionSellCandidate
 
 
 class AuctionOrderSplitterTest(unittest.TestCase):
@@ -137,3 +139,77 @@ class AuctionOrderSplitterTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.splitter.allocate(self.instrument, Decimal(1000), Decimal(10), Decimal(20000),
                                         min_order_notional=minimum)
+
+
+class AuctionSellAllocatorTest(unittest.TestCase):
+    def setUp(self):
+        self.instrument = parse_equity("000001.SZ", {}, 0, 0)
+        self.allocator = AuctionSellAllocator(Decimal(10000))
+
+    def candidate(self, key, quantity, price="9.95"):
+        return AuctionSellCandidate(
+            key, self.instrument, Decimal(quantity), Decimal(quantity), Decimal(10),
+            True, True, Decimal(price), lambda _: Decimal(price),
+        )
+
+    def select(self, candidates, projected):
+        return self.allocator.select(candidates, Decimal(projected), Decimal(78000),
+                                     Decimal(80000), Decimal(82000))
+
+    def test_whole_targets_still_fit_inside_band_after_skipping_a_large_target(self):
+        selected = self.select([self.candidate("large", 1000), self.candidate("small", 200),
+                                self.candidate("another", 100)], 82000)
+        self.assertEqual(list(selected), ["small", "another"])
+        self.assertTrue(all(choice.reason == "whole_target" for choice in selected.values()))
+
+    def test_does_not_split_within_band_to_use_up_sell_room(self):
+        self.assertEqual(self.select([self.candidate("large", 5000)], 81000), {})
+
+    def test_qualified_split_considers_limit_price_and_the_tail(self):
+        selected = self.select([self.candidate("large", 2300)], 90000)
+        self.assertEqual(selected["large"].quantities, (Decimal(1100),))
+        self.assertEqual(selected["large"].reason, "exposure_partial")
+        self.assertEqual(Decimal(2300) - selected["large"].quantity, Decimal(1200))
+
+    def test_ranked_partial_precedes_a_later_whole_target(self):
+        ranked = self.candidate("ranked_first", 9000)
+        later = self.candidate("ranked_later", 6500)
+        selected = self.allocator.select([ranked, later], Decimal(860000), Decimal(780000),
+                                         Decimal(800000), Decimal(820000))
+        self.assertEqual(list(selected), ["ranked_first"])
+        self.assertEqual(selected["ranked_first"].quantities, (Decimal(6000),))
+        self.assertEqual(selected["ranked_first"].reason, "exposure_partial")
+
+    def test_ranked_candidate_below_minimum_yields_to_later_whole_target(self):
+        selected = self.select([self.candidate("ranked_first", 700),
+                                self.candidate("ranked_later", 300)], 83200)
+        self.assertEqual(list(selected), ["ranked_later"])
+        self.assertEqual(selected["ranked_later"].reason, "whole_target")
+
+    def test_override_uses_minimum_legal_sell_to_reach_band(self):
+        selected = self.select([self.candidate("large", 700)], 83200)
+        self.assertEqual(selected["large"].quantities, (Decimal(200),))
+        self.assertEqual(selected["large"].reason, "exposure_minimum_override")
+
+    def test_override_uses_rank_when_either_stock_can_reach_band(self):
+        higher = self.candidate("ranked_first", 700)
+        lower = replace(self.candidate("ranked_later", 500), mark=Decimal(15))
+        selected = self.select([higher, lower], 83200)
+        self.assertEqual(list(selected), ["ranked_first"])
+        self.assertEqual(selected["ranked_first"].quantities, (Decimal(200),))
+
+    def test_override_replaces_a_provisional_split_without_adding_an_order(self):
+        selected = self.select([self.candidate("large", 2200)], 96500)
+        self.assertEqual(selected["large"].quantities, (Decimal(1500),))
+        self.assertEqual(selected["large"].reason, "exposure_minimum_override")
+
+    def test_override_still_respects_the_floor_and_legal_lots(self):
+        self.assertEqual(self.allocator.select([self.candidate("large", 1000)],
+                                              Decimal(82500), Decimal(81700),
+                                              Decimal(82000), Decimal(82300)), {})
+
+    def test_exchange_maximum_can_require_more_than_one_order_for_a_whole_target(self):
+        self.instrument.info["limit_order_quantity_rules"]["max_quantity"] = 600
+        selected = self.select([self.candidate("forced", 1200)], 91000)
+        self.assertEqual(selected["forced"].quantities, (Decimal(600), Decimal(600)))
+        self.assertEqual(selected["forced"].reason, "whole_target")

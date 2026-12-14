@@ -60,14 +60,17 @@ class StrategyParamsBuyMinimumTest(unittest.TestCase):
     def test_yaml_minimums_are_decimal_and_zero_disables(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "strategy.yaml"
-            path.write_text('auction_min_buy_notional: "12345.67"\ncontinuous_buy_min_notional: 0\n')
+            path.write_text('auction_min_buy_notional: "12345.67"\ncontinuous_buy_min_notional: 0\n'
+                            'auction_min_partial_sell_notional: "10001.50"\n')
             params = StrategyParams.from_yaml(str(path))
         self.assertEqual(params.auction_min_buy_notional, Decimal("12345.67"))
+        self.assertEqual(params.auction_min_partial_sell_notional, Decimal("10001.50"))
         self.assertIsInstance(params.auction_min_buy_notional, Decimal)
         self.assertEqual(params.continuous_buy_min_notional, Decimal(0))
 
     def test_invalid_minimums_fail_fast(self):
-        for name in ("auction_min_buy_notional", "continuous_buy_min_notional"):
+        for name in ("auction_min_buy_notional", "continuous_buy_min_notional",
+                     "auction_min_partial_sell_notional"):
             for value in (Decimal(-1), Decimal("NaN"), Decimal("Infinity")):
                 with self.subTest(name=name, value=value), self.assertRaisesRegex(ValueError, name):
                     StrategyParams(**{name: value})

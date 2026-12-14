@@ -39,6 +39,7 @@ def validate_auction_config(config: Any) -> None:
         ("auction_commission_rate", config.auction_commission_rate),
         ("auction_minimum_fee", config.auction_minimum_fee),
         ("auction_min_buy_notional", config.auction_min_buy_notional),
+        ("auction_min_partial_sell_notional", config.auction_min_partial_sell_notional),
     ):
         if not math.isfinite(float(value)) or float(value) < 0:
             raise ValueError(f"{name} must be finite and non-negative")

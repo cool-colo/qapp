@@ -44,6 +44,7 @@ from nautilus_trader.model.events import OrderAccepted
 from nautilus_trader.model.events import OrderExpired
 from nautilus_trader.model.identifiers import InstrumentId
 from nautilus_trader.model.identifiers import Venue
+from nautilus_trader.model.objects import Price
 from nautilus_trader.trading.strategy import Strategy
 
 from strategies.async_scheduling import AsyncAwaitableScheduler
@@ -68,10 +69,12 @@ from strategies.order_splitter import LimitOrderQuantityRules
 from strategies.order_splitter import AuctionAllocation
 from strategies.order_splitter import AuctionOrderSplitter
 from strategies.order_splitter import NotionalOrderSplitter
+from strategies.order_splitter.auction_order_splitter import AuctionSellAllocator, AuctionSellCandidate
 from strategies.pricing import PriceContext
 from strategies.pricing import SameSideBestBuyPriceStrategy
 from strategies.pricing import SameSideBestSellPriceStrategy
 from strategies.trading_control import TradingController
+from trading_orchestration.adapters.formal_target_adapter import formal_target_from_plan
 from trading_orchestration.contexts.trading_state import TradingState
 from trading_orchestration.contexts.target_state_owner import TargetStateOwner
 
@@ -404,6 +407,7 @@ class TargetQuantityStrategyConfig(StrategyConfig, kw_only=True, frozen=True):
     auction_commission_rate: float = 0.000085
     auction_minimum_fee: float = 5.0
     auction_min_buy_notional: Decimal = Decimal("10000")
+    auction_min_partial_sell_notional: Decimal = Decimal("10000")
 
     full_tick_refresh_secs: float = 1.0
     full_tick_prefetch_time: str | None = "09:27"
@@ -459,6 +463,7 @@ class TargetQuantityStrategy(TargetStateOwner, Strategy):
         self._auction_references: dict[str, AuctionReference] = {}
         self._auction_attempted: set[str] = set()
         self._auction_execution_active = False
+        self._auction_exposure_tolerance: Decimal | None = None
         from trading_orchestration.contexts.auction_session import AuctionSessionState
         self.auction_session = AuctionSessionState()
         self._auction_order_splitter = AuctionOrderSplitter(
@@ -467,7 +472,7 @@ class TargetQuantityStrategy(TargetStateOwner, Strategy):
         self._auction_budget: Decimal | None = None
         self._auction_committed_cost = Decimal("0")
         self._auction_buy_committed_notional = Decimal("0")
-        self._auction_sell_committed_cost = Decimal("0")
+        self._auction_sell_allocator = AuctionSellAllocator(config.auction_min_partial_sell_notional)
         self._validate_price_trend_config(config)
         self._validate_execution_config(config)
         if int(config.preopen_latency_max_advance_ms) < 0:
@@ -1472,7 +1477,6 @@ class TargetQuantityStrategy(TargetStateOwner, Strategy):
             self._auction_budget = None
             self._auction_committed_cost = Decimal("0")
             self._auction_buy_committed_notional = Decimal("0")
-            self._auction_sell_committed_cost = Decimal("0")
             self.auction_session.ranks = {}
         self._today_open = {}
         self._authoritative_open = set()
@@ -2218,14 +2222,16 @@ class TargetQuantityStrategy(TargetStateOwner, Strategy):
                 raise RuntimeError("replanning cancellation requires its gate and cancellation window")
             super().cancel_order(order)
 
-    def execute_opening_auction(self) -> bool:
+    def execute_opening_auction(self, exposure_tolerance: Decimal) -> bool:
         if not self._within_auction_submit_time():
             return False
         self._auction_execution_active = True
+        self._auction_exposure_tolerance = exposure_tolerance
         try:
             return self._converge_to_target(self._clock_date(), ConvergenceTrigger.OPENING_AUCTION)
         finally:
             self._auction_execution_active = False
+            self._auction_exposure_tolerance = None
 
     def opening_auction_orders_accepted(self) -> bool:
         """Complete submission only after every participating member is acknowledged.
@@ -2260,15 +2266,12 @@ class TargetQuantityStrategy(TargetStateOwner, Strategy):
                 self.config.timezone_name).date()
             if day != current_date or "opening_auction" not in (order.tags or []):
                 continue
-            notional = order.quantity.as_decimal() * order.price.as_decimal()
-            cost = notional + self._auction_order_splitter.commission(notional)
             self._auction_attempted.add(str(order.instrument_id))
-            if order.side == OrderSide.BUY:
+            if order.side == OrderSide.BUY and self._is_active_order(order):
+                notional = order.leaves_qty.as_decimal() * order.price.as_decimal()
                 previous_buy_notional += notional
                 self._auction_buy_committed_notional += notional
-                self._auction_committed_cost += cost
-            else:
-                self._auction_sell_committed_cost += cost
+                self._auction_committed_cost += notional + self._auction_order_splitter.commission(notional)
         # Before 09:25 there are no auction fills. Add acknowledged buy locks back
         # to available cash to reconstruct the initial budget across a restart.
         self._auction_budget = max(Decimal("0"), (free_cash + previous_buy_notional)
@@ -2277,8 +2280,8 @@ class TargetQuantityStrategy(TargetStateOwner, Strategy):
     def _submit_auction_orders(self, current_date: date,
                                buy_intents: dict[str, TargetOrderIntent],
                                sell_intents: dict[str, TargetOrderIntent], reason: str) -> None:
-        # No estimated auction sale proceeds fund buys. Await buy acknowledgments
-        # before snapshotting account cash or allocating either side's quota.
+        # Prior in-flight buys can still change free cash. Auction sale proceeds
+        # are unavailable when this pass submits new buys.
         if self.cache.orders_inflight(strategy_id=self.id, side=OrderSide.BUY):
             return
         free_cash = self._nautilus_free_cash()
@@ -2286,12 +2289,13 @@ class TargetQuantityStrategy(TargetStateOwner, Strategy):
             return
         if self._auction_budget is None:
             self._initialize_auction_budget(current_date, free_cash)
-        self._submit_auction_side(current_date, buy_intents, OrderSide.BUY, reason)
-        if self._auction_buy_committed_notional > 0:
-            self._submit_auction_side(current_date, sell_intents, OrderSide.SELL, reason)
+        self._submit_auction_buys(current_date, buy_intents, reason)
+        if sell_intents and self._within_auction_submit_time():
+            self._submit_auction_sells(current_date, sell_intents, reason)
 
-    def _submit_auction_side(self, current_date: date, intents: dict[str, TargetOrderIntent],
-                             side: OrderSide, reason: str) -> None:
+    def _submit_auction_buys(self, current_date: date, intents: dict[str, TargetOrderIntent],
+                             reason: str) -> None:
+        side = OrderSide.BUY
         ranks = {instrument_id: self.auction_session.ranks.get(instrument_id)
                  for instrument_id in intents}
         ranked = self._auction_order_splitter.ranked_ids(ranks, side)
@@ -2315,36 +2319,24 @@ class TargetQuantityStrategy(TargetStateOwner, Strategy):
                     convergence_trigger=original.context.details.get("convergence_trigger"),
                     trading_date=current_date,
                 )
-                committed = (self._auction_committed_cost if side == OrderSide.BUY
-                             else self._auction_sell_committed_cost)
-                side_budget = (self._auction_budget if side == OrderSide.BUY
-                               else self._auction_buy_committed_notional)
-                remaining = max(Decimal("0"), side_budget - committed)
-                if side == OrderSide.BUY:
-                    free_cash = self._nautilus_free_cash()
-                    if free_cash is None:
-                        return
-                    remaining = min(remaining, max(Decimal("0"), free_cash))
+                free_cash = self._nautilus_free_cash()
+                if free_cash is None:
+                    return
+                remaining = min(max(Decimal(0), self._auction_budget - self._auction_committed_cost),
+                                max(Decimal(0), free_cash))
                 quantity = min(quantity_left, intent.quantity)
-                allow_odd_lot = False
-                if side == OrderSide.SELL:
-                    quantity = self._clamp_sell_quantity(current_date, intent.instrument_id,
-                                                         quantity, reason, intent.context)
-                    if quantity is None or quantity <= 0:
-                        break
-                    allow_odd_lot = quantity == intent.context.details["sellable_qty"]
-                minimum = self.config.auction_min_buy_notional if side == OrderSide.BUY else Decimal("0")
+                minimum = self.config.auction_min_buy_notional
                 if self.config.auction_participation_bps:
                     intent, allocation = self._allocate_auction_participation(
-                        intent, quantity, remaining, allow_odd_lot, minimum)
+                        intent, quantity, remaining, False, minimum)
                 else:
                     allocation = self._auction_order_splitter.allocate(
                         intent.instrument, quantity, Decimal(str(intent.price)), remaining,
-                        allow_odd_lot=allow_odd_lot, min_order_notional=minimum,
+                        min_order_notional=minimum,
                     )
                 intent.context.record(
                     auction_budget=self._auction_budget, auction_side_budget_remaining=remaining,
-                    auction_side_budget=side_budget,
+                    auction_side_budget=self._auction_budget,
                     prediction_rank=ranks[instrument_id], splitter="AuctionOrderSplitter",
                     auction_allocation_reason=allocation.reason,
                     auction_allocated_notional=allocation.notional,
@@ -2368,10 +2360,9 @@ class TargetQuantityStrategy(TargetStateOwner, Strategy):
                 requested = allocation.quantities[0]
                 price = Decimal(str(intent.price))
                 expected_cost = requested * price + self._auction_order_splitter.commission(requested * price)
-                if side == OrderSide.BUY:
-                    free_cash = self._nautilus_free_cash()
-                    if free_cash is None or free_cash < expected_cost:
-                        break
+                free_cash = self._nautilus_free_cash()
+                if free_cash is None or free_cash < expected_cost:
+                    break
                 index += 1
                 if not self._submit_order_quantity(current_date, intent, requested, reason,
                                                    slice_index=index,
@@ -2384,16 +2375,182 @@ class TargetQuantityStrategy(TargetStateOwner, Strategy):
                 # A partial allocation must not expand back to the full target on
                 # the next iteration; only its unsubmitted slices remain eligible.
                 quantity_left = sum(allocation.quantities, Decimal("0")) - quantity
-                if side == OrderSide.BUY:
-                    self._auction_committed_cost += cost
-                    self._auction_buy_committed_notional += notional
-                else:
-                    self._auction_sell_committed_cost += cost
+                self._auction_committed_cost += cost
+                self._auction_buy_committed_notional += notional
                 self._auction_attempted.add(instrument_id)
-            if side == OrderSide.BUY and submitted_quantity < original.quantity:
+            if submitted_quantity < original.quantity:
                 self._deferred_buys[instrument_id] = original.context.target_qty
-            elif side == OrderSide.BUY:
+            else:
                 self._deferred_buys.pop(instrument_id, None)
+
+    def _auction_sell_projection(
+        self, current_date: date, marks: dict[str, Decimal],
+    ) -> tuple[Decimal, Decimal, Decimal, Decimal]:
+        plan = self.trading_state.formal_model
+        if (plan is None or plan.trading_date != current_date
+                or self.trading_state.planned_models.get(self._target_version) is not plan):
+            raise ValueError("formal_target_version_mismatch")
+        formal = formal_target_from_plan(plan, self._target_version, value_unweighted_targets=True)
+        account = (self.portfolio.account(venue=self._instrument_ids[0].venue)
+                   if self._instrument_ids else self.portfolio.account())
+        balance = None if account is None else account.balance_total()
+        if balance is None:
+            raise ValueError("missing_account_balance")
+
+        whole = self.market_snapshots.latest_snapshot()
+
+        def mark(instrument_id):
+            if instrument_id in marks:
+                return marks[instrument_id]
+            reference, _ = self._select_opening_auction_reference(instrument_id)
+            tick = whole.get(instrument_id)
+            if self._is_suspended_status(instrument_id):
+                price = None if tick is None else tick.last_close
+                if price is None or not math.isfinite(price) or price <= 0:
+                    price = self._last_close.get(instrument_id)
+            elif reference is not None:
+                price = reference.price
+            elif (tick is not None and tick.ts_event
+                  and self._event_trading_date(tick.ts_event) == current_date):
+                # Full-tick prices can value holdings with no executable indicative depth.
+                price = tick.last_price
+            else:
+                price = None
+            if price is None or not math.isfinite(price) or price <= 0:
+                raise ValueError(f"missing_auction_mark:{instrument_id}")
+            marks[instrument_id] = Decimal(str(price))
+            return marks[instrument_id]
+
+        held_value = Decimal(0)
+        for position in self.cache.positions_open(account_id=account.id):
+            quantity = position.signed_decimal_qty()
+            if quantity:
+                held_value += quantity * mark(str(position.instrument_id))
+        denominator = held_value + balance.as_decimal() - formal.buffer_amount
+        if not denominator.is_finite() or denominator <= 0:
+            raise ValueError("invalid_asset_denominator")
+
+        # Active leaves exclude any fills already reflected in the positions.
+        pending_sell = pending_buy = Decimal(0)
+        for order in self.replanning_orders():
+            leaves = order.leaves_qty.as_decimal()
+            if leaves <= 0:
+                continue
+            if order.side == OrderSide.SELL:
+                pending_sell += leaves * mark(str(order.instrument_id))
+            elif ("opening_auction" in (order.tags or [])
+                  and self._event_trading_date(order.ts_init) == current_date):
+                pending_buy += leaves * mark(str(order.instrument_id))
+        return formal.ratio, denominator, held_value - pending_sell, pending_buy
+
+    @staticmethod
+    def _auction_sell_limit_price(intent: TargetOrderIntent, offset: float) -> Price:
+        details = intent.context.details
+        price = auction_limit_price(
+            details["reference_price"], float(intent.instrument.price_increment), offset,
+            buy=False, lower=details["price_limit_down"], upper=details["price_limit_up"],
+        )
+        return intent.instrument.make_price(price)
+
+    def _auction_sell_quote(self, intent: TargetOrderIntent, quantity: Decimal) -> tuple[Price, float]:
+        if not self.config.auction_participation_bps:
+            return intent.price, self.config.auction_sell_offset_bps
+        virtual_qty = intent.context.details["reference_virtual_qty"]
+        offset = self.config.auction_participation_bps[auction_participation_band(quantity, virtual_qty)]
+        return self._auction_sell_limit_price(intent, offset), offset
+
+    def _submit_auction_sells(self, current_date: date, intents: dict[str, TargetOrderIntent],
+                             reason: str) -> None:
+        tolerance = self._auction_exposure_tolerance
+        assert tolerance is not None
+        marks = {key: Decimal(str(intent.context.details["reference_price"]))
+                 for key, intent in intents.items()}
+        try:
+            target_ratio, denominator, value_without_buys, pending_buy = self._auction_sell_projection(
+                current_date, marks)
+        except ValueError as exc:
+            self._execution_timing.active.context["auction_sell_deferred"] = str(exc)
+            self.log.warning(f"Auction sell allocation deferred: {exc}")
+            return
+
+        projected = value_without_buys + pending_buy
+        floor = max(Decimal(0), target_ratio - tolerance) * denominator
+        ceiling = (target_ratio + tolerance) * denominator
+        center = target_ratio * denominator
+        ranks = {key: self.auction_session.ranks.get(key) for key in intents}
+        candidates = []
+        for key in self._auction_order_splitter.ranked_ids(ranks, OrderSide.SELL):
+            if key in self._auction_attempted:
+                continue
+            intent = intents[key]
+            sellable = self._clamp_sell_quantity(current_date, intent.instrument_id,
+                                                 intent.quantity, reason, intent.context)
+            if sellable:
+                maximum_price = (self._auction_sell_limit_price(intent, min(self.config.auction_participation_bps))
+                                 if self.config.auction_participation_bps else intent.price)
+                all_sellable = sellable == intent.context.details["sellable_qty"]
+                candidates.append(AuctionSellCandidate(
+                    instrument_id=key, instrument=intent.instrument, target_quantity=intent.quantity,
+                    sellable_quantity=sellable, mark=marks[key], allow_odd_lot=all_sellable,
+                    allow_odd_lot_remainder=intent.context.target_qty == 0,
+                    maximum_price=maximum_price.as_decimal(),
+                    price_for_quantity=lambda quantity, intent=intent: self._auction_sell_quote(
+                        intent, quantity)[0].as_decimal(),
+                ))
+        selections = self._auction_sell_allocator.select(candidates, projected, floor, center, ceiling)
+        convergence = self._execution_timing.active.context
+        convergence.update(auction_target_ratio=target_ratio,
+                           auction_projected_ratio_before_sell=projected / denominator,
+                           auction_projected_ratio_after_sell=projected / denominator,
+                           auction_exposure_floor=floor / denominator,
+                           auction_exposure_ceiling=ceiling / denominator)
+        for key, selection in selections.items():
+            original = intents[key]
+            limit_notional = sum(q * self._auction_sell_quote(original, q)[0].as_decimal()
+                                 for q in selection.quantities)
+            tail_notional = (original.quantity - selection.quantity) * marks[key]
+            for index, quantity in enumerate(selection.quantities, start=1):
+                if not self._within_auction_submit_time():
+                    return
+                intent = self._target_order_intent(key, original.context.target_qty)
+                if intent is None or intent.side != OrderSide.SELL or intent.quantity < quantity:
+                    return
+                # Replan on the next pass if the executable quote moved during submission.
+                # In particular a changed participation band can change the split's minimum.
+                price, offset = self._auction_sell_quote(intent, quantity)
+                planned_price, _ = self._auction_sell_quote(original, quantity)
+                if (price != planned_price
+                        or Decimal(str(intent.context.details["reference_price"])) != marks[key]):
+                    return
+                intent = replace(intent, price=price)
+                virtual_qty = intent.context.details.get("reference_virtual_qty")
+                if virtual_qty is not None:
+                    intent.context.record(auction_participation=float(quantity / virtual_qty),
+                                          auction_offset_bps=offset)
+                value = quantity * marks[key]
+                intent.context.record(
+                    convergence_trigger=original.context.details.get("convergence_trigger"),
+                    trading_date=current_date, splitter="AuctionSellAllocator",
+                    auction_allocation_reason=selection.reason,
+                    auction_allocated_notional=limit_notional,
+                    auction_tail_notional=tail_notional,
+                    auction_min_partial_sell_notional=self.config.auction_min_partial_sell_notional,
+                    auction_minimum_overridden=selection.reason == "exposure_minimum_override",
+                    auction_projected_ratio=(projected - value) / denominator,
+                    auction_ratio_without_buy_fills=(value_without_buys - value) / denominator,
+                    auction_exposure_floor=floor / denominator,
+                    auction_exposure_ceiling=ceiling / denominator,
+                    auction_estimated_commission=self._auction_order_splitter.commission(
+                        quantity * intent.price.as_decimal()),
+                )
+                if index == 1:
+                    self._record_target(current_date, key, intent.context.target_qty, reason, intent.context)
+                if not self._submit_order_quantity(current_date, intent, quantity, reason,
+                                                   slice_index=index, slice_count=len(selection.quantities)):
+                    return
+                projected -= value
+                value_without_buys -= value
+                convergence["auction_projected_ratio_after_sell"] = projected / denominator
 
     def _allocate_auction_participation(self, intent: TargetOrderIntent, quantity: Decimal,
                                         budget: Decimal, allow_odd_lot: bool,
@@ -3768,8 +3925,8 @@ class TargetQuantityStrategy(TargetStateOwner, Strategy):
         execution_timing = dict(intent.context.details.get("execution_timing", {}))
         execution_timing.update(slice_started_ns=slice_started.timestamp_ns)
         intent.context.record(execution_timing=execution_timing)
-        if (self.config.auction_enabled and self._auction_execution_active
-                and not self._within_auction_submit_time()):
+        auction_execution = self.config.auction_enabled and self._auction_execution_active
+        if auction_execution and not self._within_auction_submit_time():
             return False
         target_qty = intent.context.target_qty
         intent.context.record(
@@ -3789,6 +3946,9 @@ class TargetQuantityStrategy(TargetStateOwner, Strategy):
             )
             intent.context.record(clamped_quantity=clamped_quantity)
             if clamped_quantity is None or clamped_quantity <= 0:
+                return False
+            if auction_execution and clamped_quantity != quantity:
+                intent.context.record(skip_reason="auction_sellable_changed")
                 return False
             quantity = clamped_quantity
         else:
@@ -3817,7 +3977,6 @@ class TargetQuantityStrategy(TargetStateOwner, Strategy):
                 f"side={intent.side.name} quantity={quantity} intent_context={intent.context.log_text()}",
             )
             return False
-        auction_execution = self.config.auction_enabled and self._auction_execution_active
         minimum = (self.config.auction_min_buy_notional if auction_execution
                    else self.config.continuous_buy_min_notional)
         notional = quantity * Decimal(str(intent.price))

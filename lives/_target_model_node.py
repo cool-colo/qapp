@@ -485,6 +485,7 @@ def build_target_model_node(
             auction_commission_rate=params.auction_commission_rate,
             auction_minimum_fee=params.auction_minimum_fee,
             auction_min_buy_notional=params.auction_min_buy_notional,
+            auction_min_partial_sell_notional=params.auction_min_partial_sell_notional,
             execution_windows=params.execution_windows,
             exchange_execution_windows=params.exchange_execution_windows,
             cancel_windows=params.cancel_windows,
