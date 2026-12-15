@@ -610,7 +610,7 @@ def build_target_model_node(
 
     strategy.configure_divid_events_loader(_load_divid_events)
     node.trader.add_strategy(strategy)
-    add_snapshot_recorder(
+    recorder = add_snapshot_recorder(
         args,
         node,
         strategy,
@@ -621,6 +621,8 @@ def build_target_model_node(
         _fetch_open_prices,
         event_reporter,
     )
+    node.persistence_recorder = recorder
+    persistence_metrics = recorder.persistence_metrics if recorder is not None else None
     if args.metrics_port and int(args.metrics_port) > 0:
         exporter = PrometheusExporter(
             config=PrometheusExporterConfig(
@@ -631,6 +633,7 @@ def build_target_model_node(
             ),
         )
         exporter.strategy_ref = strategy
+        exporter.persistence_metrics = persistence_metrics
         node.trader.add_actor(exporter)
     # --- SUBSCRIBE_ALL_EXPERIMENT (remove this block + lives/subscribe_all_experiment.py to disable) ---
     # Throwaway probe: does QMT hold quote-tick + order-book subscriptions for the
@@ -662,6 +665,7 @@ def build_target_model_node(
         status_server = LiveStatusServer(
             node=node,
             strategy_ref=strategy,
+            persistence_metrics=persistence_metrics,
             config=StatusServerConfig(
                 port=int(args.status_port),
                 addr=args.status_addr,

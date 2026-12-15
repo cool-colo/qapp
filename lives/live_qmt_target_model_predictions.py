@@ -145,12 +145,13 @@ def _add_snapshot_recorder(
     fetch_trades: Any | None = None,
     fetch_open_prices: Any | None = None,
     event_reporter: FixedTimeEventReporter | None = None,
-) -> None:
-    """Build the MySQL-backed daily-snapshot recorder actor and add it to the node."""
+) -> Any:
+    """Build and register the MySQL-backed recorder and return it for node status."""
     from backtests.result_writers.live_writer import LiveSnapshotWriter
     from backtests.result_writers.live_records import BEFORE_TRADING
     from lives.snapshot_recorder import SnapshotRecorder
     from lives.snapshot_recorder import SnapshotRecorderConfig
+    from lives.execution_audit import ExecutionAuditWriter
 
     try:
         writer = LiveSnapshotWriter.from_pymysql_kwargs(
@@ -216,6 +217,11 @@ def _add_snapshot_recorder(
         fetch_trades=fetch_trades,
         fetch_open_prices=fetch_open_prices,
         event_reporter=event_reporter.report if event_reporter is not None else None,
+        execution_audit=ExecutionAuditWriter(
+            writer.execution_audit_writer(), account_id=str(args.account_id),
+            trader_id=str(args.trader_id), instance_id=str(node.instance_id),
+            timezone_name=args.exchange_timezone, logger=node.get_logger(),
+        ),
     )
     strategy.configure_preopen_latency_persister(
         recorder.persist_preopen_latency_sample,
@@ -257,6 +263,7 @@ def _add_snapshot_recorder(
         f"before_auction={args.snapshot_before_auction_time} "
         f"before={args.snapshot_before_time} after={args.snapshot_after_time}",
     )
+    return recorder
 
 
 def build_node(args: Any, loader: legacy.LivePredictionDataLoader):

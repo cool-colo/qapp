@@ -28,6 +28,14 @@ class LiveTradingNode(TradingNode):
         )
         self._disconnection_timeout = config.timeout_disconnection
         self._shutdown_timeout = config.timeout_shutdown
+        self.persistence_recorder = None
+
+    def dispose(self) -> None:
+        try:
+            super().dispose()
+        finally:
+            if self.persistence_recorder is not None:
+                self.persistence_recorder.stop_execution_audit()
 
     async def run_async(self) -> None:
         self._runtime_task = self.kernel.loop.create_task(super().run_async())

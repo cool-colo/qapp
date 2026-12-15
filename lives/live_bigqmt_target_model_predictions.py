@@ -211,12 +211,13 @@ def build_node(args: Any, loader: legacy.LivePredictionDataLoader):
             timeout_connection_secs=600.0,
         )
 
-    def _add_recorders(recorder_args: Any, node: Any, strategy: Any, *sources: Any) -> None:
-        _add_snapshot_recorder(recorder_args, node, strategy, *sources)
+    def _add_recorders(recorder_args: Any, node: Any, strategy: Any, *sources: Any) -> Any:
+        recorder = _add_snapshot_recorder(recorder_args, node, strategy, *sources)
         if recorder_args.bigqmt_tick_trace_enabled:
             from lives.tick_trace_logging import BigQMTTickTraceLogger
 
             node.trader.add_actor(BigQMTTickTraceLogger())
+        return recorder
 
     return build_target_model_node(args, loader, _make_venue_clients, _add_recorders)
 

@@ -1,11 +1,54 @@
 # 交易执行耗时日志
 
-每轮收敛结束后，策略通过现有 Nautilus logger 输出一条 INFO 日志，以
-`live_convergence ` 开头，后面是单行 JSON。`live_convergence` 只是日志标识，
-不创建或写入同名 MySQL 表，也不进入下单决策的数据库写入队列。
+## 订单与任务写库状态
 
-正常执行、没有下单、窗口/暂停/锁/目标状态导致的跳过、异常和任务取消都会记录。
-不采样，不修改收敛周期、撤单延迟或交易规则；不测量启动、`sleep(10)` 或 risk manager。
+启用新版节点前，在对应环境的 MySQL 库单独执行
+`scripts/create_live_task_action.sql`。节点启动时审查连接池按需建连。
+`live_task_action` 从启用后开始积累。同日重启后按 `instance_id` 和
+`sequence` 区分进程。现有 `live_order_decision` 新增的类型为
+`SUBMISSION_BLOCKED`、`AUCTION_PARTIAL_ALLOCATION`、`BROKER_REJECTION`。
+260200 柜台拒单在 `context.reason` 保留原始原因。可解析的金额分别在
+`context.p_enable_balance` 和 `context.p_business_frozen_balance`。
+拒单的 `decision_ns` 和 `decision_time` 均取 Nautilus 事件初始化时间。
+缺少初始化时间时，两个字段均取记录器接收时间。
+
+```sql
+SELECT instance_id, sequence, action_ns, run_id, action, reason, target_version, evidence
+FROM live_task_action
+WHERE account_id = 'ACCOUNT' AND trader_id = 'TRADER'
+  AND trade_date = '2026-12-15' AND task_id = 'normal_execution'
+ORDER BY action_ns, instance_id, sequence;
+
+SELECT decision_time, stock_code, client_order_id, decision_type,
+       reason_code, target_version, context
+FROM live_order_decision
+WHERE account_id = 'ACCOUNT' AND trader_id = 'TRADER'
+  AND trade_date = '2026-12-15'
+  AND decision_type IN ('SUBMISSION_BLOCKED', 'AUCTION_PARTIAL_ALLOCATION', 'BROKER_REJECTION')
+ORDER BY decision_ns, id;
+```
+
+`/health` 的 `persistence` 和 Prometheus 的 `qapp_persistence_*`
+分别提供 `order_event`、`order_decision`、`execution_audit` 三个写入器的
+内存状态。待写数量包含正在写入的记录。耗时以秒计，`queue` 表示入队到首次
+写库尝试，`database_success` 和 `database_failure` 分别统计成功和失败的
+数据库调用，`end_to_end` 统计入队到写入成功。数据库调用包含连接池和事务提交。
+`persisted_at` 仍是最终成功那次调用的开始时间。
+
+新增审查队列共 4,096 个待写位置。队列满、有限重试耗尽和关停排空超时时，
+丢弃数记在 `qapp_persistence_dropped_count_total{writer="execution_audit"}`，
+并记录告警。停机等待超时时会立即统计并报告已丢弃的排队记录，单独标明
+在途写入的结果是否仍未知。原有订单事件与成交线程独立写入。
+
+## 执行轮次计时
+
+策略在内存中采集各轮收敛耗时。当前 `_emit_convergence` 的 INFO 输出关闭。
+启用该输出时，`live_convergence ` 后跟一行 JSON。MySQL 里的每笔报单决策仍保留
+关联用的 `convergence_id` 及该笔决策的分段耗时。
+
+计时覆盖正常执行、没有下单、窗口或状态跳过、异常和任务取消。
+计时不改变收敛周期、撤单延迟或交易规则。启动、`sleep(10)` 和 risk manager
+耗时在这套计时的范围之外。
 收敛记录不额外保留内存历史，也没有用于落库的订阅/重放机制。
 
 下单决策仍通过 `SnapshotRecorder` 写入现有 MySQL `live_order_decision`。

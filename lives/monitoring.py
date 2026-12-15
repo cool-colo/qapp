@@ -26,6 +26,8 @@ from nautilus_trader.common.enums import LogColor
 
 try:  # Optional dependency — degrade gracefully if absent.
     from prometheus_client import Gauge
+    from prometheus_client import REGISTRY
+    from prometheus_client.core import CounterMetricFamily, GaugeMetricFamily
     from prometheus_client import start_http_server
 
     _PROMETHEUS_AVAILABLE = True
@@ -68,6 +70,55 @@ if _PROMETHEUS_AVAILABLE:
     _SCRAPE_OK = Gauge("qapp_exporter_up", "1 if the last metrics collection succeeded", _LABELS)
 
 
+class PersistenceCollector:
+    """Collect worker snapshots on the Prometheus HTTP thread."""
+
+    _COUNTERS = {
+        "failed_attempts": "Cumulative failed write attempts since startup",
+        "dropped_count": "Cumulative audit records dropped since startup",
+    }
+    _GAUGES = {
+        "pending_count": "Queued or in-flight persistence records",
+        "oldest_age_secs": "Age of the oldest outstanding persistence record",
+        "running": "1 if the persistence worker is running",
+    }
+    _TIMINGS = {
+        "count": "Cumulative persistence timing samples",
+        "sum_secs": "Cumulative duration of persistence timing samples",
+        "last_secs": "Duration of the latest persistence timing sample",
+        "max_secs": "Maximum duration of persistence timing samples",
+    }
+
+    def __init__(self, account: str, metrics) -> None:
+        self._account = account
+        self._metrics = metrics
+
+    def describe(self):
+        yield from self._families().values()
+
+    def collect(self):
+        families = self._families()
+        for writer, metrics in self._metrics().items():
+            for name in (*self._GAUGES, *self._COUNTERS):
+                families[name].add_metric([self._account, writer], metrics.get(name, 0))
+            for stage, sample in metrics["timing"].items():
+                for name in self._TIMINGS:
+                    families[name].add_metric([self._account, writer, stage], sample[name])
+        yield from families.values()
+
+    def _families(self):
+        labels = ["account", "writer"]
+        return {
+            **{name: GaugeMetricFamily(f"qapp_persistence_{name}", description, labels=labels)
+               for name, description in self._GAUGES.items()},
+            **{name: CounterMetricFamily(f"qapp_persistence_{name}", description, labels=labels)
+               for name, description in self._COUNTERS.items()},
+            **{name: GaugeMetricFamily(f"qapp_persistence_timing_{name}", description,
+                                       labels=[*labels, "stage"])
+               for name, description in self._TIMINGS.items()},
+        }
+
+
 class PrometheusExporter(Actor):
     """Periodically snapshots portfolio/cache state into Prometheus gauges."""
 
@@ -81,6 +132,8 @@ class PrometheusExporter(Actor):
         # its in-memory health counters can be read. The Cache does not store live
         # Strategy instances, so there is no cache lookup for this.
         self.strategy_ref: Any = None
+        self.persistence_metrics = None
+        self._persistence_collector = None
 
     def on_start(self) -> None:
         if not self._enabled:
@@ -89,6 +142,16 @@ class PrometheusExporter(Actor):
                 "Install with `pip install prometheus_client` to enable metrics.",
             )
             return
+        if self.persistence_metrics is not None:
+            collector = PersistenceCollector(
+                self.config.account_label, self.persistence_metrics,
+            )
+            try:
+                REGISTRY.register(collector)
+            except ValueError:
+                self.log.warning("Prometheus persistence metrics are already registered")
+            else:
+                self._persistence_collector = collector
         if not self._server_started:
             start_http_server(self.config.port, addr=self.config.addr)
             self._server_started = True
@@ -106,6 +169,9 @@ class PrometheusExporter(Actor):
             )
 
     def on_stop(self) -> None:
+        if self._persistence_collector is not None:
+            REGISTRY.unregister(self._persistence_collector)
+            self._persistence_collector = None
         if self._enabled:
             try:
                 self.clock.cancel_timer(self._TIMER)

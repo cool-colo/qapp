@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+from typing import Callable
 
 
 @dataclass
@@ -56,9 +57,12 @@ class LiveStatusServer:
         node: Any,
         strategy_ref: Any = None,
         config: StatusServerConfig | None = None,
+        *,
+        persistence_metrics: Callable[[], dict] | None = None,
     ) -> None:
         self._node = node
         self._strategy_ref = strategy_ref
+        self._persistence_metrics = persistence_metrics
         self._config = config or StatusServerConfig()
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -105,6 +109,8 @@ class LiveStatusServer:
         status = self._node.health_status()
         status["server_time"] = datetime.now(timezone.utc).isoformat()
         status["strategy_health"] = self._strategy_health()
+        if self._persistence_metrics is not None:
+            status["persistence"] = self._persistence_metrics()
         return status
 
     def _strategy_health(self) -> dict:

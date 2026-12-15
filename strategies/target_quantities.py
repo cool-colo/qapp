@@ -48,6 +48,7 @@ from nautilus_trader.model.objects import Price
 from nautilus_trader.trading.strategy import Strategy
 
 from strategies.async_scheduling import AsyncAwaitableScheduler
+from strategies.execution_audit import OrderAuditObservation
 from strategies.execution_timing import ConvergenceEvent
 from strategies.execution_timing import ConvergenceTiming
 from strategies.execution_timing import ExecutionTiming
@@ -495,6 +496,7 @@ class TargetQuantityStrategy(TargetStateOwner, Strategy):
         self._deferred_buys: dict[str, Decimal] = {}
         self._converge_lock = threading.Lock()
         self._execution_timing = ExecutionTiming(lambda: int(self.clock.timestamp_ns()))
+        self._execution_audit_sink: Callable[[list[OrderAuditObservation]], None] | None = None
         self._quote_observations: dict[str, tuple[int, int, int, int]] = {}
         self._rejected_order_ids: set[str] = set()
         self._insufficient_funds: set[str] = set()
@@ -2286,6 +2288,9 @@ class TargetQuantityStrategy(TargetStateOwner, Strategy):
             return
         free_cash = self._nautilus_free_cash()
         if free_cash is None:
+            if self._execution_audit_sink is not None:
+                for intent in buy_intents.values():
+                    self._audit_cash_gate(current_date, intent.context, "missing_free_cash")
             return
         if self._auction_budget is None:
             self._initialize_auction_budget(current_date, free_cash)
@@ -2321,6 +2326,7 @@ class TargetQuantityStrategy(TargetStateOwner, Strategy):
                 )
                 free_cash = self._nautilus_free_cash()
                 if free_cash is None:
+                    self._audit_cash_gate(current_date, intent.context, "missing_free_cash")
                     return
                 remaining = min(max(Decimal(0), self._auction_budget - self._auction_committed_cost),
                                 max(Decimal(0), free_cash))
@@ -2348,6 +2354,9 @@ class TargetQuantityStrategy(TargetStateOwner, Strategy):
                                                 and allocation.reason == "whole_target"
                                                 and allocation.notional <= self.config.auction_min_buy_notional),
                 )
+                if self._execution_audit_sink is not None:
+                    intent.context.record(audit_requested_qty=original.quantity,
+                                          audit_allocated_slices=allocation.quantities)
                 if not recorded_target:
                     self._record_target(current_date, instrument_id, intent.context.target_qty,
                                         reason, intent.context)
@@ -2362,6 +2371,9 @@ class TargetQuantityStrategy(TargetStateOwner, Strategy):
                 expected_cost = requested * price + self._auction_order_splitter.commission(requested * price)
                 free_cash = self._nautilus_free_cash()
                 if free_cash is None or free_cash < expected_cost:
+                    self._audit_cash_gate(current_date, intent.context,
+                                          "missing_free_cash" if free_cash is None else "insufficient_cash",
+                                          free_cash, expected_cost)
                     break
                 index += 1
                 if not self._submit_order_quantity(current_date, intent, requested, reason,
@@ -2543,6 +2555,9 @@ class TargetQuantityStrategy(TargetStateOwner, Strategy):
                     auction_estimated_commission=self._auction_order_splitter.commission(
                         quantity * intent.price.as_decimal()),
                 )
+                if self._execution_audit_sink is not None:
+                    intent.context.record(audit_requested_qty=original.quantity,
+                                          audit_allocated_slices=selection.quantities)
                 if index == 1:
                     self._record_target(current_date, key, intent.context.target_qty, reason, intent.context)
                 if not self._submit_order_quantity(current_date, intent, quantity, reason,
@@ -2616,6 +2631,8 @@ class TargetQuantityStrategy(TargetStateOwner, Strategy):
             finally:
                 if owned:
                     self._emit_convergence(self._execution_timing.finish(timing))
+                if timing.order_audit:
+                    self._publish_execution_audit(timing.order_audit)
 
     def _run_convergence(
         self,
@@ -3502,6 +3519,8 @@ class TargetQuantityStrategy(TargetStateOwner, Strategy):
                     defer_reason="insufficient_funds_backoff",
                 )
                 self._deferred_buys[instrument_id] = target_qty
+                self._audit_cash_gate(trading_date, intent.context, "insufficient_funds_backoff",
+                                      free_cash)
                 continue
             if intent.side != OrderSide.BUY:
                 continue
@@ -5409,12 +5428,50 @@ class TargetQuantityStrategy(TargetStateOwner, Strategy):
                 extra=extra,
             ),
         )
+        if self._execution_audit_sink is not None and (
+            (status == "submitted" and (side == "buy" or self._auction_execution_active))
+            or (status == "skipped" and self._auction_execution_active and order_id is None)
+            or (status == "deferred" and reason in {"missing_free_cash", "insufficient_cash"})
+        ):
+            self._observe_execution_audit(trading_date, side, status, reason, extra["intent_context"])
         self.log.info(
             f"Recorded order instrument_id={instrument_id} side={side} quantity={quantity} "
             f"target_qty={target_qty} status={status} reason={reason} order_id={order_id} "
             f"intent_context={intent_context.log_text()}",
             color=LogColor.BLUE,
         )
+
+    def set_execution_audit_sink(self, sink: Callable[[list[OrderAuditObservation]], None] | None) -> None:
+        self._execution_audit_sink = sink
+
+    def _audit_cash_gate(self, trading_date, intent, reason, available=None, estimated_cost=None):
+        if self._execution_audit_sink is not None:
+            context = intent.snapshot()
+            context.update(available_cash_at_defer=available, slice_estimated_cost=estimated_cost)
+            self._observe_execution_audit(trading_date, "buy", "deferred", reason, context)
+
+    def _observe_execution_audit(self, trading_date, side, status, reason, context) -> None:
+        timing = self._execution_timing.active
+        observation = OrderAuditObservation(
+            trading_date, int(self.clock.timestamp_ns()), self._target_version,
+            self._target_signal_date, "auction" if self._auction_execution_active else "continuous",
+            side, status, reason, context, timing.convergence_id if timing is not None else None,
+        )
+        if timing is None:
+            self._publish_execution_audit([observation])
+        elif timing.order_audit is None:
+            timing.order_audit = [observation]
+        else:
+            timing.order_audit.append(observation)
+
+    def _publish_execution_audit(self, observations: list[OrderAuditObservation]) -> None:
+        sink = self._execution_audit_sink
+        if sink is not None:
+            try:
+                sink(observations)
+            except Exception:
+                # Audit must never interrupt an execution decision.
+                return
 
 
 _INSUFFICIENT_FUNDS_MARKERS = (

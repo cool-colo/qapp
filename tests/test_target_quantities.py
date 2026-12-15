@@ -343,6 +343,9 @@ class TestableTargetQuantityStrategy:
     _remember_today_fill = TargetQuantityStrategy._remember_today_fill
     _schedule_convergence = TargetQuantityStrategy._schedule_convergence
     _emit_convergence = TargetQuantityStrategy._emit_convergence
+    _audit_cash_gate = TargetQuantityStrategy._audit_cash_gate
+    _observe_execution_audit = TargetQuantityStrategy._observe_execution_audit
+    _publish_execution_audit = TargetQuantityStrategy._publish_execution_audit
     _converge_to_target_locked = TargetQuantityStrategy._converge_to_target_locked
     _converge_async = TargetQuantityStrategy._converge_async
     _awaiting_pre_open_reconcile = TargetQuantityStrategy._awaiting_pre_open_reconcile
@@ -649,6 +652,7 @@ class TargetQuantityStrategyTest(unittest.TestCase):
         # Instrumentation observes the fake clock without advancing it; only the
         # trading methods advance this deliberately stepwise fixture clock.
         strategy._execution_timing = ExecutionTiming(lambda: strategy.clock.ts)
+        strategy._execution_audit_sink = None
         # Keep emitted events only in tests; production writes a JSON log line.
         strategy.convergence_events = []
         strategy._emit_convergence = lambda event: (

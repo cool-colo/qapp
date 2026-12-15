@@ -69,6 +69,7 @@ from backtests.result_writers.live_records import LiveTradeRecord
 from backtests.result_writers.live_records import LiveWholeMarketSnapshotSummary
 from lives.order_event_persistence import AsyncOrderEventWriter
 from lives.order_event_persistence import OrderEventWrite
+from lives.execution_audit import ExecutionAuditWriter
 from lives.order_decision_persistence import AsyncOrderDecisionWriter
 from strategies.target_quantities import DepthBookSnapshot
 from strategies.target_quantities import OrderDecisionEvent
@@ -141,10 +142,12 @@ class SnapshotRecorder(Actor):
         event_reporter: Callable[[str, str, dict[str, Any]], None] | None = None,
         order_event_writer: AsyncOrderEventWriter | None = None,
         order_decision_writer: AsyncOrderDecisionWriter | None = None,
+        execution_audit: ExecutionAuditWriter | None = None,
     ) -> None:
         super().__init__(config)
         self._writer = writer
         self._strategy = strategy_ref
+        self._execution_audit = execution_audit
         self._fetch_full_tick = fetch_full_tick
         self._fetch_positions = fetch_positions
         self._fetch_orders = fetch_orders
@@ -180,6 +183,13 @@ class SnapshotRecorder(Actor):
     def on_start(self) -> None:
         self._order_event_writer.start()
         self._order_decision_writer.start()
+        if self._execution_audit is not None:
+            try:
+                self._execution_audit.start()
+                self._strategy.orchestration.set_task_audit_sink(self._execution_audit.submit_tasks)
+                self._strategy.set_execution_audit_sink(self._execution_audit.submit_orders)
+            except Exception as exc:
+                self.log.warning(f"execution audit setup failed: {type(exc).__name__}")
         self._subscribe_order_events()
         self._strategy.add_order_decision_listener(self._on_order_decision)
         for event in tuple(self._strategy.order_decision_events):
@@ -227,6 +237,21 @@ class SnapshotRecorder(Actor):
     def order_decision_persistence_metrics(self) -> dict[str, Any]:
         """Return side-effect-free decision queue health."""
         return self._order_decision_writer.metrics()
+
+    def persistence_metrics(self) -> dict[str, Any]:
+        metrics = {
+            "order_event": self.order_event_persistence_metrics(),
+            "order_decision": self.order_decision_persistence_metrics(),
+        }
+        if self._execution_audit is not None:
+            metrics["execution_audit"] = self._execution_audit.metrics()
+        for writer in metrics.values():
+            writer.pop("last_error", None)
+        return metrics
+
+    def stop_execution_audit(self) -> None:
+        if self._execution_audit is not None:
+            self._execution_audit.stop()
 
     def persist_preopen_latency_sample(self, sample: PreopenLatencySample) -> None:
         """Queue one first-wins latency probe without blocking the strategy callback."""
@@ -1171,6 +1196,9 @@ class SnapshotRecorder(Actor):
                     trade_record=None if reconciliation_fill else trade_record,
                 ),
             )
+            if (self._execution_audit is not None and event_record.event_type == "OrderRejected"
+                    and event_record.reason and "260200" in event_record.reason):
+                self._execution_audit.submit(event_record)
         except Exception as exc:
             self.log.warning(f"order event enqueue failed: {exc}")
 

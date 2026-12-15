@@ -14,6 +14,8 @@ from typing import Any
 from typing import Callable
 from typing import Iterator
 
+from strategies.execution_audit import OrderAuditObservation
+
 
 @dataclass(frozen=True)
 class TimingPoint:
@@ -34,6 +36,7 @@ class ConvergenceTiming:
     status: str = "completed"
     reason: str = "converged"
     context: dict[str, Any] = field(default_factory=dict)
+    order_audit: list[OrderAuditObservation] | None = None
 
 
 @dataclass(frozen=True)

@@ -47,6 +47,8 @@ class StrategyBridge:
         self._event_pending = False
         self.execution_not_before_ns = 0
         self.last_exposure_assessment = {}
+        self._task_audit_sink = None
+        self._pending_task_audit = []
         self.engine = TaskOrchestrator(
             stabilizer_factory=lambda _scope: self.components.build("stabilizer", self.config.cleanup_component),
             audit=self._audit)
@@ -197,10 +199,32 @@ class StrategyBridge:
             {"sequence": record.sequence, "time_ns": record.now_ns, "action": record.action,
              "task": record.task_id, "run": record.run_id, "reason": record.reason,
              "evidence": record.evidence}, ensure_ascii=False, default=str, sort_keys=True))
+        if self._task_audit_sink is not None:
+            self._pending_task_audit.append((record, self.host._target_version))
+
+    def set_task_audit_sink(self, sink) -> None:
+        with self.host._trading_action_lock:
+            self._task_audit_sink = sink
+            if sink is not None:
+                sink([
+                    (record, record.evidence.get("target_version") or record.evidence.get("version"))
+                    for record in self.engine.records
+                ])
+
+    def _flush_task_audit(self) -> None:
+        if not self._pending_task_audit:
+            return
+        records, self._pending_task_audit = self._pending_task_audit, []
+        if self._task_audit_sink is not None:
+            try:
+                self._task_audit_sink(records)
+            except Exception:
+                return
 
     def start(self):
         with self.host._trading_action_lock:
             self.engine.start(int(self.host.clock.timestamp_ns()))
+            self._flush_task_audit()
             with self._command_lock:
                 self.started = True
         for name in self.scheduled_triggers:
@@ -296,6 +320,7 @@ class StrategyBridge:
                 self._tick_once(evaluate_triggers=evaluate_triggers)
             finally:
                 self._tick_running = False
+                self._flush_task_audit()
 
     def _tick_once(self, *, evaluate_triggers=True):
         with self.host._trading_action_lock:
@@ -414,6 +439,7 @@ class StrategyBridge:
                 self._published_state = {**self.engine.snapshot(), "planning_status": self._planning_state()}
             if self.TIMER in self.host.clock.timer_names:
                 self.host.clock.cancel_timer(self.TIMER)
+            self._flush_task_audit()
 
     @contextmanager
     def operations(self, *, windows=None):

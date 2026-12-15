@@ -6,6 +6,7 @@ import logging
 import queue
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from dataclasses import replace
 from datetime import datetime
@@ -15,6 +16,7 @@ from typing import Callable
 from backtests.result_writers.live_records import LiveOrderEventRecord
 from backtests.result_writers.live_records import LiveOrderRecord
 from backtests.result_writers.live_records import LiveTradeRecord
+from lives.persistence_timing import PersistenceTiming
 
 
 @dataclass(frozen=True)
@@ -55,7 +57,8 @@ class AsyncOrderEventWriter:
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
         self._drained = threading.Condition(self._lock)
-        self._queued_at: list[float] = []
+        self._queued_at: deque[float] = deque()
+        self._timing = PersistenceTiming()
         self._accepting = False
         self._pending_count = 0
         self._failed_attempts = 0
@@ -112,13 +115,14 @@ class AsyncOrderEventWriter:
         now = time.monotonic()
         with self._lock:
             oldest_age = max(0.0, now - self._queued_at[0]) if self._queued_at else 0.0
-            return {
+            status = {
                 "pending_count": self._pending_count,
                 "oldest_age_secs": oldest_age,
                 "failed_attempts": self._failed_attempts,
                 "last_error": self._last_error,
                 "running": self._thread is not None and self._thread.is_alive(),
             }
+        return {**status, "timing": self._timing.snapshot()}
 
     def _run(self) -> None:
         while True:
@@ -126,11 +130,13 @@ class AsyncOrderEventWriter:
             if item is self._STOP:
                 return
             assert isinstance(item, OrderEventWrite)
+            self._timing.observe("queue", item.enqueued_monotonic)
             self._persist_with_retry(item)
+            self._timing.observe("end_to_end", item.enqueued_monotonic)
             with self._drained:
                 self._pending_count -= 1
                 if self._queued_at:
-                    self._queued_at.pop(0)
+                    self._queued_at.popleft()
                 if self._pending_count == 0:
                     self._drained.notify_all()
 
@@ -138,6 +144,7 @@ class AsyncOrderEventWriter:
         delay = self._retry_initial_secs
         while True:
             event_record = replace(write.event_record, persisted_at=self._now())
+            started = time.monotonic()
             try:
                 self._writer.write_realtime_order_event(
                     event_record,
@@ -146,6 +153,7 @@ class AsyncOrderEventWriter:
                     write.trade_record,
                 )
             except Exception as exc:  # noqa: BLE001 - retried and exposed in health
+                self._timing.observe("database_failure", started)
                 with self._lock:
                     self._failed_attempts += 1
                     self._last_error = str(exc)
@@ -156,6 +164,7 @@ class AsyncOrderEventWriter:
                 time.sleep(delay)
                 delay = min(self._retry_max_secs, delay * 2)
                 continue
+            self._timing.observe("database_success", started)
             with self._lock:
                 self._last_error = None
             return

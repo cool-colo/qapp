@@ -593,7 +593,7 @@ class LiveSnapshotWriter:
         self._logger.warning(message % args if args else message)
 
     @staticmethod
-    def _create_engine(connect_kwargs: Mapping[str, Any]):
+    def _create_engine(connect_kwargs: Mapping[str, Any], *, pool_size: int = 5, max_overflow: int = 5):
         try:
             import pymysql  # noqa: F401  (validates the driver is importable)
         except ImportError as exc:
@@ -622,10 +622,17 @@ class LiveSnapshotWriter:
             "mysql+pymysql://",
             creator=_creator,
             poolclass=QueuePool,
-            pool_size=5,
-            max_overflow=5,
+            pool_size=pool_size,
+            max_overflow=max_overflow,
             pool_pre_ping=True,
             pool_recycle=3600,
+        )
+
+    def execution_audit_writer(self) -> "LiveSnapshotWriter":
+        kwargs = {**self._connect_kwargs, "connect_timeout": 2, "read_timeout": 2, "write_timeout": 2}
+        return LiveSnapshotWriter(
+            engine=self._create_engine(kwargs, pool_size=1, max_overflow=0),
+            create_tables=False,
         )
 
     def close(self) -> None:
@@ -1411,6 +1418,16 @@ class LiveSnapshotWriter:
                 self._close_cursor(cursor)
         finally:
             connection.close()
+
+    def write_task_action(self, row: Mapping[str, Any]) -> None:
+        values = {**row, "evidence": _json_dumps(row["evidence"])}
+        columns = ", ".join(self._quote_identifier(column) for column in values)
+        placeholders = ", ".join(["%s"] * len(values))
+        self._execute(
+            f"INSERT INTO `live_task_action` ({columns}) VALUES ({placeholders}) "
+            "ON DUPLICATE KEY UPDATE `sequence` = VALUES(`sequence`)",
+            tuple(values.values()),
+        )
 
     def upsert_trade(self, record: LiveTradeRecord) -> None:
         self._upsert_many(
