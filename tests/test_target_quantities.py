@@ -7,6 +7,7 @@ from concurrent.futures import Future
 from dataclasses import dataclass
 from dataclasses import field
 from datetime import date
+from datetime import time
 from datetime import timedelta
 from decimal import Decimal
 from unittest.mock import MagicMock
@@ -2280,6 +2281,15 @@ class TargetQuantityStrategyTest(unittest.TestCase):
             self.assertEqual(snapshot.ts_event, ts_event)
             self.assertEqual(snapshot.ts_init, ts_init)
             self.assertEqual(snapshot.observed_ns, ts_init)
+
+    def test_time_window_keeps_session_indices_and_end_point_policy(self) -> None:
+        windows = "missing,bad-09:00,09:30-11:30,13:00-14:56:30"
+        index = TargetQuantityStrategy._time_window_index
+        self.assertEqual(index(time(9, 30), windows), 2)
+        self.assertEqual(index(time(11, 30), windows), 2)
+        self.assertIsNone(index(time(11, 30), windows, end_exclusive=True))
+        self.assertEqual(index(time(14, 56, 29), windows, end_exclusive=True), 3)
+        self.assertIsNone(index(time(14, 56, 30), windows, end_exclusive=True))
 
     def test_order_book_depth_logs_all_during_open_and_close_windows(self) -> None:
         strategy = self.make_strategy()

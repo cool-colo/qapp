@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+from unittest.mock import MagicMock
+
 import pytest
 
+from web.app import _attach_realtime_position_ranks
 from web.db import quote_qualified_table
 from web.signal_quality_report import build_signal_quality_sql
 from web.signal_series_report import build_signal_series_sql
@@ -55,6 +58,41 @@ def test_signal_quality_sql_uses_prediction_database() -> None:
     )
 
     assert "FROM `quant_models`.`daily_predictions`" in sql
+
+
+def test_realtime_positions_query_only_held_ranks() -> None:
+    data = MagicMock()
+    data.clickhouse.query.return_value = [
+        {"stock_code": "000001.SZ", "signal_rank": "1", "actual_return_rank": "2"},
+        {"stock_code": "000004.SZ", "signal_rank": "4", "actual_return_rank": None},
+    ]
+    client = MagicMock()
+    positions = [{"stock_code": "000001.SZ"}, {"stock_code": "000004.SZ"}]
+    client.get.return_value = {
+        "predictions_database": "models", "predictions_table": "scores", "signal_date": "2026-12-15",
+    }
+
+    _attach_realtime_position_ranks(data, client, positions, "2026-12-16")
+
+    assert positions == [
+        {"stock_code": "000001.SZ", "signal_rank": 1, "actual_return_rank": 2},
+        {"stock_code": "000004.SZ", "signal_rank": 4, "actual_return_rank": None},
+    ]
+    client.get.assert_called_once_with("/strategy/signals")
+    sql = data.clickhouse.query.call_args.args[0]
+    assert "p.pred_date = toDate('2026-12-15')" in sql
+    assert "WHERE p.code IN ('000001.SZ', '000004.SZ')" in sql
+    assert "toFloat64(last_price) / toFloat64(session_open) - 1" in sql
+
+
+def test_realtime_positions_skip_rank_sources_without_holdings() -> None:
+    data = MagicMock()
+    client = MagicMock()
+
+    _attach_realtime_position_ranks(data, client, [], "2026-12-16")
+
+    client.get.assert_not_called()
+    data.clickhouse.query.assert_not_called()
 
 
 def test_trade_signal_relation_prefers_explicit_order_lineage() -> None:

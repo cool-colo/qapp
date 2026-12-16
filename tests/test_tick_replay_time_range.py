@@ -228,6 +228,27 @@ class TickReplayTimeRangeTest(unittest.TestCase):
                     last=10, open=10, prev_close=10, volume=1000, total_turnover=10000,
                     a1=10, b1=10, a1_v=1000, b1_v=1000)
 
+    def test_ricequant_separates_marks_depth_and_quotes(self):
+        provider = ClickHouseRicequantTickDataProvider(ClickHouseConnectionConfig(), data_latency_ms=100)
+        raw = self.ricequant_row('11:29:57')
+        rows = [dict(raw, last=41.76, b1=41.76, b1_v=2369520, a1=0, a1_v=0),
+                dict(self.ricequant_row('11:29:58'), last=9.01, b1=None, b1_v=None, a1=9.02),
+                dict(self.ricequant_row('11:29:59'), last=9.03, b1=0, a1=0),
+                dict(self.ricequant_row('11:30:00'), last=0, a1=0, b1=0)]
+        ticks = provider.build_ticks(rows, {'000001.XSHE': CODES[0]})
+        instruments = {CODES[0]: parse_equity(CODES[0], {}, 0, 0)}
+        events, quotes = runner.prepare_tick_replay_event_data(
+            SimpleNamespace(exchange_timezone='Asia/Shanghai'), ticks, instruments, capture_auction=False)
+        depths = runner.prepare_tick_replay_depth_data(ticks, instruments)
+        self.assertEqual(len(ticks), 3)
+        self.assertFalse(quotes)
+        self.assertEqual([(int(book.bids[0].size), int(book.asks[0].size)) for book in depths],
+                         [(2369520, 0), (0, 1000)])
+        fields = [event.data.full_tick_snapshot[f'{CODES[0]}.QMT'] for event in events]
+        self.assertEqual([item['last_price'] for item in fields], [41.76, 9.01, 9.03])
+        self.assertEqual(fields[0]['ts_event'], events[0].ts_init - 100_000_000)
+        self.assertEqual(Decimal(str(fields[0]['last_price'])) * 1499, Decimal('62598.24'))
+
     def test_ricequant_pushes_minute_and_receive_delay_bounds_into_sql(self):
         provider = ClickHouseRicequantTickDataProvider(ClickHouseConnectionConfig(), data_latency_ms=250)
         rows = [self.ricequant_row(clock) for clock in

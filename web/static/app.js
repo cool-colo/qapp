@@ -1071,10 +1071,16 @@ $("#report-refresh").addEventListener("click", loadReport);
 // ---------------------------------------------------------------------------
 // Signal-quality report tab (信号质量)
 // ---------------------------------------------------------------------------
+const SQ_RANK_COUNTS = {
+  top50_followup_rank: "top50_followup_rank_count",
+  top50_return_rank: "top50_return_rank_count",
+};
+const SQ_RANK_COLS = Object.keys(SQ_RANK_COUNTS);
 // Per-day metric columns (must match SIGNAL_QUALITY_COLUMNS in the backend).
 const SIGQUAL_METRICS = [
   "rankic", "ic", "ls10",
   "top20_label_return", "top50_label_return",
+  ...SQ_RANK_COLS,
   "top20_label_excess", "top50_label_excess",
   "benchmark_label_return", "sample_count",
 ];
@@ -1085,6 +1091,8 @@ const SQ_HEADERS = {
   ls10: "LS10",
   top20_label_return: "Top20收益",
   top50_label_return: "Top50收益",
+  top50_followup_rank: "Top50模型平均排名",
+  top50_return_rank: "Top50实际收益平均排名",
   top20_label_excess: "Top20超额",
   top50_label_excess: "Top50超额",
   benchmark_label_return: "基准收益",
@@ -1106,7 +1114,7 @@ const SQ_SIGN_COLS = new Set([
   "top20_label_return", "top50_label_return",
   "top20_label_excess", "top50_label_excess", "benchmark_label_return",
 ]);
-const SQ_INT_COLS = new Set(["sample_count"]);
+const SQ_INT_COLS = new Set(["sample_count", ...SQ_RANK_COLS]);
 
 // Small stats helpers matching the reference aggregation (pandas mean / sample std
 // ddof=1 / share > 0). NaN-safe: they operate on the finite numbers only.
@@ -1142,6 +1150,7 @@ function buildSignalQualitySummary(rows) {
   // TopN columns: mean return + positive ratio (share of days with return > 0).
   out.top20_label_return = `均值 ${_fmtPct(_mean(col("top20_label_return")))}｜胜率 ${_fmtPct(_positiveRatio(col("top20_label_return")))}`;
   out.top50_label_return = `均值 ${_fmtPct(_mean(col("top50_label_return")))}｜胜率 ${_fmtPct(_positiveRatio(col("top50_label_return")))}`;
+  for (const field of SQ_RANK_COLS) out[field] = _mean(col(field));
   out.top20_label_excess = `均值 ${_fmtPct(_mean(col("top20_label_excess")))}`;
   out.top50_label_excess = `均值 ${_fmtPct(_mean(col("top50_label_excess")))}`;
   out.benchmark_label_return = `均值 ${_fmtPct(_mean(col("benchmark_label_return")))}`;
@@ -1440,7 +1449,9 @@ setInterval(() => {
   }
 }, 30000);
 
+let signalQualityRequestId = 0;
 async function loadSignalQuality() {
+  const requestId = ++signalQualityRequestId;
   if (!state.account) return;
   if (!hasNodeApi()) { nodeApiHint("#sq-table"); return; }
   const start = $("#sq-start").value || monthsBefore(null, 1);
@@ -1450,26 +1461,33 @@ async function loadSignalQuality() {
   if (!$("#sq-end").value) $("#sq-end").value = end;
   try {
     const res = await api("/api/signal_quality", { ...accountParams(), start, end, holding_days: holding });
+    if (requestId !== signalQualityRequestId) return;
     const { columns, rows } = res;
     const hint = $("#sq-hint");
     if (hint) {
       hint.textContent = `预测库 ${res.predictions_database || "?"}.${res.predictions_table || "?"}｜窗口 ${res.holding_days} 日｜`
         + "标签=复权开盘价 t+1→t+(N+1)，基准=中证全指；"
-        + "近端信号无完整未来窗口时，用 T+1 持有至今(复权开→现价)或实时(现价/开)近似，见「标签来源」列";
+        + "模型排名取 T+N 日。实际收益排名按该窗口的复权收益排序，未到期或退出开盘价缺失时用现价估算。";
     }
     renderTable("#sq-table", rows, {
-      columns,
+      columns: columns.filter((field) => !Object.values(SQ_RANK_COUNTS).includes(field)),
       headers: SQ_HEADERS,
       csvDate: csvDateRange(start, end),
       signCols: SQ_SIGN_COLS,
       intCols: SQ_INT_COLS,
       footerFn: buildSignalQualitySummary,
-      // Map the raw label_source flag to Chinese; leave every other cell default.
-      cellFn: (c, v) => (c === "label_source" ? `<td class="text">${SQ_LABEL_SOURCE[v] || v || ""}</td>` : undefined),
+      cellFn: (c, v) => {
+        if (Object.hasOwn(SQ_RANK_COUNTS, c)) return `<td>${_fmtNum(v, 0)}</td>`;
+        if (c === "label_source") return `<td class="text">${SQ_LABEL_SOURCE[v] || v || ""}</td>`;
+      },
       // Amber-tint any approximate (non-normal) row so it's never mistaken for exact.
       rowClass: (row) => (row.label_source && row.label_source !== "normal" ? "approx-row" : ""),
     });
-  } catch (e) { toast(e.message); $("#sq-table").innerHTML = '<div class="empty">无数据</div>'; }
+  } catch (e) {
+    if (requestId !== signalQualityRequestId) return;
+    toast(e.message);
+    $("#sq-table").innerHTML = '<div class="empty">无数据</div>';
+  }
 }
 $("#sq-refresh").addEventListener("click", loadSignalQuality);
 $("#sq-holding").addEventListener("change", loadSignalQuality);
@@ -3348,12 +3366,13 @@ for (const [view, plot] of [["kline", plotKline], ["stock-kline", plotKline],
 // ---------------------------------------------------------------------------
 // Column order + Chinese headers mirror the broker 持仓 screen.
 const RT_COLS = [
-  "account", "stock_code", "stock_name", "volume", "can_use_volume", "frozen",
+  "stock_code", "stock_name", "signal_rank", "actual_return_rank", "volume", "can_use_volume", "frozen",
   "avg_price", "last_price", "unrealized_pnl", "pnl_ratio", "day_change",
   "day_pnl", "market_value", "position_cost", "action",
 ];
 const RT_HEADERS = {
-  account: "资金账号", stock_code: "证券代码", stock_name: "证券名称",
+  stock_code: "证券代码", stock_name: "证券名称",
+  signal_rank: "信号排名", actual_return_rank: "收益排名",
   volume: "当前拥股", can_use_volume: "可用数量", frozen: "冻结数量",
   avg_price: "成本价", last_price: "最新价", unrealized_pnl: "持仓盈亏",
   pnl_ratio: "盈亏比例", day_change: "当日涨幅", day_pnl: "当日盈亏",
@@ -3362,7 +3381,7 @@ const RT_HEADERS = {
 const RT_SIGN_COLS = new Set(["unrealized_pnl", "pnl_ratio", "day_change", "day_pnl"]);
 // Ratios rendered as percentages.
 const RT_RATE_COLS = new Set(["pnl_ratio", "day_change"]);
-const RT_INT_COLS = new Set(["volume", "can_use_volume", "frozen"]);
+const RT_INT_COLS = new Set(["volume", "can_use_volume", "frozen", "signal_rank", "actual_return_rank"]);
 
 // The per-row 卖出 button cell (the only custom cell in the realtime table).
 function rtActionCell(row) {
@@ -3382,7 +3401,7 @@ function buildRtFooter(rows, asset, filtered) {
   const a = asset || {};
   const sumCol = (c) => rows.reduce((acc, r) => acc + (typeof r[c] === "number" ? r[c] : 0), 0);
   return {
-    account: "合计",
+    stock_code: "合计",
     market_value: (!filtered && typeof a.market_value === "number") ? a.market_value : sumCol("market_value"),
     position_cost: sumCol("position_cost"),
     unrealized_pnl: sumCol("unrealized_pnl"),
@@ -4068,7 +4087,7 @@ async function loadRealtime() {
   }
   try {
     const { positions, asset, classifications } = await api("/api/realtime/positions",
-      { account: state.account.account_id, trader: state.account.trader_id });
+      { account: state.account.account_id, trader: state.account.trader_id, include_ranks: activeSub?.id === "rt-positions" });
     renderRealtime(positions, asset, classifications || {});
     renderRealtimeAsset(asset);
     $("#rt-updated").textContent = "更新于 " + new Date().toLocaleTimeString();

@@ -1,5 +1,57 @@
 # Opening auction execution and tick replay
 
+## Continuous replay validation
+
+Run the following from the repository root in the `quant` environment. Choose a
+new output directory and a range containing three complete trading days. The
+example uses the local RiceQuant dataset, not a live venue.
+
+```bash
+python -m backtests.target_model_predictions.validate_replay \
+  --root output/replay-check-001 --start 2026-12-10 --end 2026-12-14 \
+  --predictions-table daily_model_predictions_glfix_a5_drop40_only_top50_plus100_w4_20260924
+```
+
+The runner copies the strategy and task settings, selects the backtest optimizer,
+disables result writes, and sets a 09:20–10:30 window, 09:36–09:59 correction
+and 10:00–10:30 normal execution. Each independent process keeps a single engine
+across sessions. `--preflight-only` checks coverage without running the engine.
+The full run records optimizer responses; `--replay-optimizer-from DIR` checks
+the recorded `inputs.sha256` before replay and each subsequent request before
+using the response. Missing or different input fingerprints stop the run.
+`--replay-audit` requires an isolated report directory and backtest mode. An
+unsuccessful optimizer response fails strict validation. Ordinary runs retain
+the strategy's existing planning failure handling; inspect the error log and
+planning records before interpreting results.
+
+Tick-table runs freeze security names as of midnight on the start date, not
+daily. Listing dates are checked separately across the replay universe, so new
+listings still obey `min_listed_days`. Conflicting dates, or missing dates when
+this filter is enabled, stop the run.
+
+Both full and streamed tick runs use the requested `[start, end)` clock range.
+A date-only end includes that entire date. DAY expiration is scheduled just
+after the close, including between short daily windows, but never beyond the
+final end boundary. Use an end later than 15:00 to include the final settlement.
+
+`--tick-streaming --tick-stream-universe all` streams the original signal union;
+`active` (the streaming default) limits execution ticks to tracked symbols and
+queries already-received planning observations. `--tick-batch-minutes` defaults
+to 60. The validator compares full, all/15 and active/1,15,60. Nonzero exit means
+the run failed or equivalence was not established. Inspect `request_mismatch.json`
+for optimizer drift or `comparison/summary.json` for the first event difference.
+Run `python -m backtests.target_model_predictions.replay_comparison DIR` to
+repeat comparison without contacting the optimizer or ClickHouse.
+
+`daily_data_quality.csv` counts available source observations, not executions.
+Preflight skips out-of-session intervals after applying the receive delay.
+At least one usable observation is required across the requested range, even
+for `--load-only`. Active replay can legitimately load none of those rows.
+`daily_replay_metrics.csv` counts delivered tick observations; SQL counters include
+tick queries and coverage checks only. `replay_metrics.json` includes preparation,
+engine, reporting and export phases. Historical cache growth, restart recovery,
+and live latency are not validated by a three-day comparison.
+
 Opening auction execution is opt-in in `configs/strategy.yaml`. It uses the same
 Nautilus strategy, target quantities, and order reconciliation as continuous trading.
 The auction is the day's first trading operation, so starting Nautilus position
@@ -149,9 +201,18 @@ Before 09:25 equal `a1/b1` supplies the indicative price. The single 09:25 resul
 `open` and `volume` supply the final uniform auction price and volume; later
 cumulative volume is never substituted. During continuous trading, displayed
 one-level prices and sizes supply finite simulated liquidity. The five-level data
-is ordinary tick data, not a Level-2 order feed. One-sided/invalid continuous
-quotes are excluded conservatively.
-Orders execute against newly received continuous observations only; between
+is ordinary tick data, not a Level-2 order feed. RiceQuant `last` supplies the
+continuous valuation mark independently of the book. Each valid side replaces
+the corresponding depth; an absent opposite side is empty, never copied from
+the prior snapshot. A mark without levels supplies no liquidity. Only positive
+bid and ask prices produce a QuoteTick. Daily coverage separates two-sided,
+bid-only, ask-only and price-only observations; valuation counts overlap these
+categories and include post-open closing indications, not auction results.
+Single-sided depth updates valuation and replaces the strategy book, but does
+not execute orders. Nautilus requires both sides initialized before invoking
+the fill model; a cold Active symbol must not match differently from a symbol
+with historical two-sided depth. Orders execute against newly received
+two-sided continuous observations only; between
 ticks, the simulator does not assume old displayed liquidity is still available.
 Continuous matching requires both exchange and receive time in the same continuous
 session: 09:30–11:30 or 13:00–14:57, with 14:57 excluded. RiceQuant observations at

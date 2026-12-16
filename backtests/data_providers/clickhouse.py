@@ -66,6 +66,7 @@ class ClickHouseBarDataProvider(BarDataProvider):
             raise ValueError("period_column and period_value must be provided together")
         self.connection = connection
         self.schema = schema
+        self.response_observer = None
 
     def prepare_bars(
         self,
@@ -170,7 +171,10 @@ ORDER BY {ts_col} ASC{limit_clause}
         except URLError as exc:
             raise RuntimeError(f"ClickHouse request failed: {exc}") from exc
 
-        return [json.loads(line) for line in raw.splitlines() if line.strip()]
+        rows = [json.loads(line) for line in raw.splitlines() if line.strip()]
+        if self.response_observer is not None:
+            self.response_observer(len(rows), len(raw.encode('utf-8')))
+        return rows
 
     @staticmethod
     def build_bars(

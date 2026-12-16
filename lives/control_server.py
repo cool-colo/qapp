@@ -793,10 +793,9 @@ class LiveControlServer:
     def _whole_market_ticks_payload(self) -> dict:
         """The live whole-market (京沪深A) full-tick snapshot, for label fallbacks.
 
-        Emits one row per instrument that has both a positive open and last_price
-        in the node's in-memory ``_whole_market_status``. Used by the dashboard's
-        信号质量 report to approximate the label for yesterday's signal date (which
-        has no offline T+1 row yet) as an intraday ``last_price/open - 1`` return.
+        Emits one row per instrument with a positive last price, including when
+        the open is missing. The dashboard uses available live opens and last
+        prices to complete or approximate forward returns.
         ``trade_date`` is the node's current trading day so a stale snapshot can't
         relabel older dates on the dashboard side.
         """
@@ -808,14 +807,12 @@ class LiveControlServer:
         for iid_text, tick in snapshot.items():
             open_price = _float_or_none(tick.open)
             last_price = _float_or_none(tick.last_price)
-            if open_price is None or open_price <= 0:
-                continue
             if last_price is None or last_price <= 0:
                 continue
             rows.append(
                 {
                     "stock_code": self._stock_code(iid_text).upper(),
-                    "open": open_price,
+                    "open": open_price if open_price is not None and open_price > 0 else None,
                     "last_price": last_price,
                     "last_close": _float_or_none(tick.last_close),
                 },

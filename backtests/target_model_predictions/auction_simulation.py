@@ -35,8 +35,24 @@ class AuctionReplayFillModel(FillModel):
         self.final_observations: dict[tuple[str, object, str], HistoricalTick] = {}
         self.latest: dict[str, HistoricalTick] = {}
         self.consumed: dict[tuple[str, int, OrderSide], int] = {}
+        self.bounded = False
+        self._continuous_keys: dict[str, int] = {}
+        self._liquidity_day = None
 
     def observe(self, instrument_id: str, row: HistoricalTick) -> None:
+        if self.bounded:
+            day = row.ts_event // 86_400_000_000_000
+            if self._liquidity_day != day:
+                self._liquidity_day = day
+                self.consumed.clear()
+                self._continuous_keys.clear()
+                self.latest.clear()
+            if row.kind == "quote":
+                previous_key = self._continuous_keys.get(instrument_id)
+                if previous_key is not None and previous_key != row.ts_event:
+                    for side in (OrderSide.BUY, OrderSide.SELL):
+                        self.consumed.pop((instrument_id, previous_key, side), None)
+                self._continuous_keys[instrument_id] = row.ts_event
         if row.kind in {"auction", "closing_auction"}:
             day = pd.Timestamp(row.ts_event, unit="ns", tz="UTC").tz_convert("Asia/Shanghai").date()
             key = (instrument_id, day, row.kind)
@@ -79,10 +95,7 @@ class AuctionReplayFillModel(FillModel):
             session = continuous_session_index(event_time.time())
             if session is None or continuous_session_index(local_time.time()) != session:
                 return book
-            # Execute only against a newly received observation. Between ticks,
-            # or when one-sided quotes were excluded, old displayed liquidity
-            # is not evidence that a new order can still trade at that price.
-            if now != row.ts_init:
+            if now != row.ts_init or not row.bid_size or not row.ask_size:
                 return book
             size = row.ask_size if order.side == OrderSide.BUY else row.bid_size
             price = Decimal(str(row.ask_price if order.side == OrderSide.BUY else row.bid_price))
@@ -104,6 +117,10 @@ class AuctionReplayFillModel(FillModel):
         return book
 
 
+def session_deadline(day):
+    return (pd.Timestamp(day, tz='Asia/Shanghai') + pd.Timedelta(hours=15)).value + 1
+
+
 class AuctionReplayModule(SimulationModule):
     def __init__(self, fill_model: AuctionReplayFillModel,
                  rows: dict[tuple[str, int], HistoricalTick]):
@@ -117,12 +134,18 @@ class AuctionReplayModule(SimulationModule):
             bucket = row.ts_event // 86_400_000_000_000
             if bucket not in expirations:
                 day = pd.Timestamp(row.ts_event, unit='ns', tz='UTC').tz_convert('Asia/Shanghai').normalize()
-                expirations[bucket] = (day + pd.Timedelta(hours=15)).value + 1
+                expirations[bucket] = session_deadline(day.date())
             if row.kind == 'closing_auction':
                 expirations[bucket] = max(expirations[bucket], row.ts_init + 1)
-        self.expirations = tuple(sorted(expirations.values()))
+        self.expirations = sorted(expirations.values())
         self.expiration_index = 0
         self.expiration_events = []
+
+    def register_session(self, day) -> int:
+        deadline = session_deadline(day)
+        if not self.expirations or deadline > self.expirations[-1]:
+            self.expirations.append(deadline)
+        return deadline
 
     def pre_process(self, data):
         key = (str(data.instrument_id), int(data.ts_init))
@@ -155,6 +178,8 @@ class AuctionReplayModule(SimulationModule):
         self.fill_model.final_observations.clear()
         self.fill_model.latest.clear()
         self.fill_model.consumed.clear()
+        self.fill_model._continuous_keys.clear()
+        self.fill_model._liquidity_day = None
 
 
 class AShareReplayFeeModel(FeeModel):
@@ -183,17 +208,20 @@ class AShareReplayFeeModel(FeeModel):
         return Money(brokerage + stamp, instrument.quote_currency)
 
 
-def auction_execution_report(engine, strategy, model) -> pd.DataFrame:
+def auction_execution_report(engine, strategy, model, *, fills=None) -> pd.DataFrame:
     """Per-symbol auction outcome; final-volume coverage is reported explicitly."""
-    fills = engine.trader.generate_fills_report()
+    if fills is None:
+        fills = engine.trader.generate_fills_report()
+    fills_by_order = {} if fills.empty else fills.groupby(fills.index.astype(str), sort=False).indices
     rows = []
     for order in engine.cache.orders():
         if "opening_auction" not in (order.tags or []):
             continue
         submitted = pd.Timestamp(order.ts_init, unit="ns", tz="UTC").tz_convert("Asia/Shanghai")
         auction_fills = []
-        if not fills.empty:
-            selected = fills[fills.index.astype(str) == str(order.client_order_id)]
+        order_rows = fills_by_order.get(str(order.client_order_id))
+        if order_rows is not None:
+            selected = fills.iloc[order_rows]
             for _, fill in selected.iterrows():
                 event = pd.Timestamp(fill.ts_event).tz_convert("Asia/Shanghai")
                 if event.date() == submitted.date() and "09:25:00" <= event.strftime("%H:%M:%S") < "09:30:00":

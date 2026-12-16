@@ -16,6 +16,16 @@ from backtests.data_providers.historical_ticks import validate_final_auction_res
 from backtests.time_range import BacktestTimeRange
 
 
+def receive_windows(lower, upper, delay_ns):
+    origin = lower.normalize() + pd.Timedelta(delay_ns, unit='ns')
+    for start, end in [('09:15:00', '09:25:05.000000001'),
+                       ('09:30:00', '11:30:00.000001'), ('13:00:00', '15:00:00.000000001')]:
+        first = max(lower, origin + pd.Timedelta(start))
+        last = min(upper, origin + pd.Timedelta(end))
+        if first < last:
+            yield first, last
+
+
 def ricequant_symbol(stock_code: str) -> str:
     symbol, exchange = stock_code.rsplit(".", 1)
     exchanges = {"SZ": "XSHE", "SH": "XSHG"}
@@ -43,13 +53,34 @@ class ClickHouseRicequantTickDataProvider:
         self.client = ClickHouseBarDataProvider(connection, ClickHouseBarSchema())
 
     def load(self, *, start: str, end: str, symbols: set[str],
-             daily_window: str | None = None) -> list[HistoricalTick]:
+             daily_window: str | None = None, allow_empty: bool = False) -> list[HistoricalTick]:
+        return self._load(start, end, symbols, daily_window, allow_empty=allow_empty)
+
+    def snapshot(self, *, start: str, end: str, symbols: set[str],
+                 first_tradable: bool = False) -> list[HistoricalTick]:
+        """Return one usable observation per symbol in a single session window."""
+        return self._load(start, end, symbols, None, allow_empty=True,
+                          snapshot_order="ASC" if first_tradable else "DESC")
+
+    def coverage(self, *, start, end, symbols):
+        return self._load(start, end, symbols, None, allow_empty=True, coverage=True)
+
+    def next_observation(self, *, start, end, symbols):
+        rows = self._load(start, end, symbols, None, allow_empty=True,
+                          snapshot_order='ASC', include_indicative=True)
+        return rows[0].ts_init if rows else None
+
+    def _load(self, start, end, symbols, daily_window, *, allow_empty, snapshot_order=None,
+              coverage=False, include_indicative=False):
         time_range = BacktestTimeRange.parse(start, end, daily_window=daily_window)
         if not symbols:
+            if allow_empty:
+                return []
             raise ValueError("RiceQuant tick replay requires a nonempty universe")
         # The inspected RiceQuant source covers SH/SZ only. Do not invent a BJ
         # symbol suffix or silently omit selected instruments.
         mapping = {ricequant_symbol(code): code for code in symbols}
+        ordered = sorted(mapping)
         # Restrict to selected strategy candidates and daily partitions. Neither
         # the final-per-day DWD table nor an unbounded whole-market scan is used.
         result = []
@@ -72,10 +103,59 @@ class ClickHouseRicequantTickDataProvider:
                 day += timedelta(days=1)
                 continue
             for offset in range(0, len(mapping), 100):
-                chunk = sorted(mapping)[offset:offset + 100]
+                chunk = ordered[offset:offset + 100]
+                day_text = day.isoformat()
+                select_filter = ""
+                definitions = ''
+                ordering = "ORDER BY datetime, order_book_id, tick_sequence"
+                columns = 'order_book_id, datetime, tick_sequence, last, open, prev_close, volume, total_turnover, a1, a1_v, b1, b1_v'
+                if snapshot_order or coverage:
+                    indicative_start = f"toDateTime64('{day_text} 09:25:00',9,'Asia/Shanghai')"
+                    valid = 'prev_close > 0 AND isFinite(prev_close)'
+                    indicative = f'(datetime < {indicative_start} AND a1=b1 AND a1>0 AND isFinite(a1))'
+                    auction = f'''(datetime >= {indicative_start} AND datetime <= {indicative_start} + INTERVAL 5 SECOND
+                       AND open>0 AND volume>0 AND isFinite(open) AND isFinite(volume))'''
+                    definitions = '''WITH
+    ifNull(b1>0 AND isFinite(b1) AND b1_v>0 AND isFinite(b1_v), 0) AS has_bid,
+    ifNull(a1>0 AND isFinite(a1) AND a1_v>0 AND isFinite(a1_v), 0) AS has_ask,
+    ifNull(last>0 AND isFinite(last), 0) AS has_last'''
+                    continuous = f"""(((toHour(datetime)=9 AND toMinute(datetime)>=30) OR toHour(datetime)=10
+        OR (datetime >= toDateTime64('{day_text} 11:00:00',9,'Asia/Shanghai')
+            AND datetime < toDateTime64('{day_text} 11:30:00.000001',9,'Asia/Shanghai'))
+        OR toHour(datetime)>=13)
+        AND (has_bid OR has_ask OR has_last))"""
+                    kinds = [auction, continuous]
+                    if snapshot_order != 'ASC' or include_indicative:
+                        kinds.append(indicative)
+                    usable = f"({valid} AND ({' OR '.join(kinds)}))"
+                    if snapshot_order == 'ASC' and not include_indicative:
+                        usable = f'({usable} AND open>0 AND isFinite(open))'
+                    select_filter = f'AND {usable}'
+                    ordering = (f"ORDER BY datetime {snapshot_order}, tick_sequence {snapshot_order}"
+                                "\nLIMIT 1 BY order_book_id")
+                    if coverage:
+                        select_filter = ''
+                        ordering = 'GROUP BY order_book_id'
+                        columns = f'''order_book_id, count() AS raw_count,
+                            groupBitXor(cityHash64(tuple(datetime, tick_sequence, last, open, prev_close,
+                                volume, total_turnover, a1, a1_v, b1, b1_v))) AS tick_hash,
+                            count() - uniqExact(datetime) AS duplicates,
+                            countIf({valid} AND {auction}) AS auctions,
+                            countIf({valid} AND (({indicative} AND open != 0)
+                                OR ({auction} AND volume != floor(volume))
+                                OR ({continuous} AND ((has_bid AND has_ask AND b1>a1)
+                                    OR (has_ask AND a1_v!=floor(a1_v)) OR (has_bid AND b1_v!=floor(b1_v)))))) AS invalid,
+                            countIf({valid} AND {continuous} AND has_last) AS valuation_count,
+                            countIf({valid} AND {continuous} AND has_bid AND has_ask) AS two_sided_count,
+                            countIf({valid} AND {continuous} AND has_bid AND NOT has_ask) AS bid_only_count,
+                            countIf({valid} AND {continuous} AND has_ask AND NOT has_bid) AS ask_only_count,
+                            countIf({valid} AND {continuous} AND NOT has_bid AND NOT has_ask) AS price_only_count,
+                            countIf({usable}) AS usable_count,
+                            minIf(toUnixTimestamp64Nano(toDateTime64(datetime,9)), {usable}) AS first_ns,
+                            maxIf(toUnixTimestamp64Nano(toDateTime64(datetime,9)), {usable}) AS last_ns'''
                 sql = f"""
-SELECT order_book_id, datetime, tick_sequence, last, open, prev_close, volume,
-       total_turnover, a1, a1_v, b1, b1_v
+{definitions}
+SELECT {columns}
 FROM {self.table}
 PREWHERE trading_date = toDate({quote_literal(day.isoformat())})
      AND order_book_id IN ({','.join(quote_literal(code) for code in chunk)})
@@ -83,13 +163,20 @@ WHERE datetime >= toDateTime64({quote_literal(day.isoformat() + ' 09:15:00')},9,
   AND datetime <= toDateTime64({quote_literal(day.isoformat() + ' 15:00:00')},9,'Asia/Shanghai')
   AND datetime >= toDateTime64({quote_literal(sql_time(query_start))},9,'Asia/Shanghai')
   AND datetime < toDateTime64({quote_literal(sql_time(query_end))},9,'Asia/Shanghai')
-ORDER BY datetime, order_book_id, tick_sequence
+{select_filter}
+{ordering}
 FORMAT JSONEachRow
 """
-                result.extend(row for row in self.build_ticks(self.client.fetch_json_each_row(sql), mapping)
+                raw = self.client.fetch_json_each_row(sql)
+                if coverage:
+                    result.extend(dict(row, symbol=mapping[row['order_book_id']]) for row in raw)
+                    continue
+                result.extend(row for row in self.build_ticks(raw, mapping)
                               if time_range.contains(row.ts_init))
             day += timedelta(days=1)
-        if not result:
+        if coverage:
+            return result
+        if not result and not allow_empty:
             raise ValueError("No usable ricequant_stock_tick data in requested time range/universe")
         validate_final_auction_results(result)
         result.sort(key=lambda tick: (tick.ts_init, tick.symbol, tick.ts_event))
@@ -137,18 +224,31 @@ FORMAT JSONEachRow
                     int(volume), float(close), float(price)))
             elif (continuous_session_index(event.time()) is not None
                   or "14:57:00" <= clock_time <= "15:00:00"):
-                values = (raw["a1"], raw["b1"], raw["a1_v"], raw["b1_v"], raw["open"])
-                if any(value is None or not math.isfinite(value) or value <= 0 for value in values):
-                    continue  # No executable two-sided quote, e.g. suspension/limit lock.
-                if raw["b1"] > raw["a1"]:
+                bid, bid_size = _level(raw['b1'], raw['b1_v'])
+                ask, ask_size = _level(raw['a1'], raw['a1_v'])
+                last = _positive(raw.get('last'))
+                if not (bid_size or ask_size or last):
+                    continue
+                if bid_size and ask_size and bid > ask:
                     raise ValueError(f"Crossed continuous RiceQuant quote: {symbol} {event}")
-                if int(raw["a1_v"]) != raw["a1_v"] or int(raw["b1_v"]) != raw["b1_v"]:
-                    raise ValueError("RiceQuant quote quantities must be whole shares")
                 # A day's cumulative volume is not verified final closing-auction
                 # volume. Preserve closing observations as information only.
                 kind = "quote" if continuous_session_index(event.time()) is not None else "closing_indicative"
                 result.append(HistoricalTick(symbol, kind, event.value,
-                    event.value + self.delay_ns, float(raw["b1"]), float(raw["a1"]),
-                    int(raw["b1_v"]), int(raw["a1_v"]), float(close), float(raw["open"])))
+                    event.value + self.delay_ns, bid, ask, bid_size, ask_size,
+                    float(close), _positive(raw['open']), last or None))
         validate_final_auction_results(result)
         return result
+
+
+def _positive(value):
+    return float(value) if value is not None and math.isfinite(value) and value > 0 else 0.0
+
+
+def _level(price, size):
+    price = _positive(price)
+    if not price or size is None or not math.isfinite(size) or size <= 0:
+        return price, 0
+    if int(size) != size:
+        raise ValueError('RiceQuant quote quantities must be whole shares')
+    return price, int(size)

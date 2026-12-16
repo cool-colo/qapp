@@ -38,6 +38,21 @@ class FakeStrategy:
 
 
 class RealtimeTicksPayloadTest(unittest.TestCase):
+    def test_whole_market_snapshot_keeps_last_price_when_open_is_missing(self) -> None:
+        strategy = FakeStrategy()
+        strategy.market_snapshots = SimpleNamespace(latest_snapshot=lambda: {
+            "000001.SZ.BIGQMT": TickSnapshot(open=0.0, last_price=10.5),
+            "600000.SH.BIGQMT": TickSnapshot(open=10.0, last_price=0.0),
+        })
+        server = LiveControlServer(node=SimpleNamespace(), strategy_ref=strategy)
+
+        result = server._whole_market_ticks_payload()
+
+        self.assertEqual(result["count"], 1)
+        self.assertEqual(result["ticks"][0]["stock_code"], "000001.SZ")
+        self.assertIsNone(result["ticks"][0]["open"])
+        self.assertEqual(result["ticks"][0]["last_price"], 10.5)
+
     def test_returns_only_requested_available_ticks_and_reports_missing(self) -> None:
         server = LiveControlServer(
             node=SimpleNamespace(),

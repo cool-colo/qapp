@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, time
+from functools import cached_property
 import re
 
 import pandas as pd
@@ -67,13 +68,20 @@ class BacktestTimeRange:
     def end_ns(self) -> int:
         return self.end.value
 
+    @cached_property
+    def _daily_times(self) -> tuple[time, time] | None:
+        if self.daily_window is None:
+            return None
+        lower, upper = self.daily_window.split("-")
+        return time.fromisoformat(lower), time.fromisoformat(upper)
+
     def contains(self, timestamp_ns: int) -> bool:
         if not self.start_ns <= timestamp_ns < self.end_ns:
             return False
-        if self.daily_window is None:
+        if self._daily_times is None:
             return True
         local = pd.Timestamp(timestamp_ns, unit="ns", tz="UTC").tz_convert(self.start.tz)
-        lower, upper = map(time.fromisoformat, self.daily_window.split('-'))
+        lower, upper = self._daily_times
         return lower <= local.time() < upper
 
     def bounds_for_date(self, day: date) -> tuple[pd.Timestamp, pd.Timestamp]:

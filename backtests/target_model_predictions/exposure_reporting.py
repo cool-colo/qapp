@@ -39,6 +39,17 @@ class ExposureReplayRecorder(Actor):
 
     def capture(self, stage):
         context = self.strategy.orchestration.snapshot_provider.capture_positions()
+        audit = self.strategy.replay_audit
+        if self.strategy.metrics and stage == 'session_end':
+            self.strategy.metrics.end_window()
+        if audit and stage == 'session_end':
+            day = self.strategy._clock_date()
+            held = self.strategy._held_quantities()
+            audit.record('session', context.now_ns, dict(
+                holdings=held, sellable={iid: self.strategy.planning_sellable_quantity(iid, day) for iid in held},
+                open_orders=sorted(str(order.client_order_id) for order in self.strategy.cache.orders_open()),
+                inflight=sorted(str(order.client_order_id) for order in self.strategy.cache.orders_inflight()),
+            ))
         assessment = self.strategy.orchestration.snapshot_provider.assessor.assess(context)
         target = context.target
         value = sum((p.quantity * p.price for p in context.positions.values()), Decimal(0))
@@ -63,7 +74,7 @@ class ExposureReplayRecorder(Actor):
         ))
 
 
-def exposure_replay_reports(strategy, snapshots, fills):
+def exposure_replay_reports(strategy, snapshots, fills, *, diagnostics=None):
     """Attribute executions by originating order, including late corrective fills."""
     orders = {event.order_id: event for event in strategy.order_events
               if event.status == 'submitted' and event.order_id}
@@ -71,7 +82,7 @@ def exposure_replay_reports(strategy, snapshots, fills):
     windows = parse_cancel_windows(strategy.orchestration.config.exposure.windows)
     for fill in fills.reset_index().to_dict('records'):
         order_id = str(fill['client_order_id'])
-        order = orders.get(order_id)
+        order = orders.get(order_id) if diagnostics is None else diagnostics.order(order_id)
         if order is None:
             raise ValueError(f'Fill has no strategy submission: {order_id}')
         version = order.extra['target_version']
@@ -94,7 +105,8 @@ def exposure_replay_reports(strategy, snapshots, fills):
         before, after = points.get('correction_0_before'), points.get('correction_0_after')
         normal = points.get('normal_before')
         daily = [row for row in attributed if row['trading_date'] == day and row['phase'] == 'exposure_correction']
-        records = [r for r in strategy.orchestration.engine.records
+        actions = strategy.orchestration.engine.records if diagnostics is None else diagnostics.actions(day)
+        records = [r for r in actions
                    if r.task_id == 'exposure_correction'
                    and pd.Timestamp(r.now_ns, unit='ns', tz='UTC').tz_convert(strategy.config.timezone_name).date().isoformat() == day]
         row = dict(trading_date=day,

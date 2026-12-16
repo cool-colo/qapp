@@ -7,6 +7,7 @@ static ECharts frontend mounted at ``/``. Bind to 127.0.0.1 (see web/run.sh).
 from __future__ import annotations
 
 import json
+import math
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from functools import lru_cache
@@ -24,7 +25,7 @@ from web import opening_auction_report
 from web import order_execution_report
 from web import trade_loss_report
 from web.scheduler_report import build_scheduler_report
-from web.realtime_minute_report import query_realtime_minutes
+from web.realtime_minute_report import build_realtime_position_ranks_sql, query_realtime_minutes
 from web.config import AppConfig, load_config
 from web.db import actual_local_fill_filter
 from web.db import DataAccess, MySqlSource, NodeApiClient, jsonable, jsonable_rows, quote_literal
@@ -142,9 +143,9 @@ def _prediction_table(
 def _fetch_realtime_ticks(client: NodeApiClient) -> dict[str, Any] | None:
     """Best-effort node whole-market snapshot for the signal-quality rule-2 fallback.
 
-    Returns ``{"date": "YYYY-MM-DD", "rows": [(code, open, last_price), …]}`` filtered
-    to positive open/last, or ``None`` if the node is unreachable or reports nothing —
-    the report still renders the normal + T+1 rows in that case. The ``t1_intraday``
+    Returns ``{"date": "YYYY-MM-DD", "rows": [(code, open, last_price), …]}`` with
+    positive last prices and zero for missing opens, or ``None`` if there are no usable
+    quotes. The ``t1_intraday``
     label's dividend/split adjustment is sourced from ClickHouse (``dwd_stock_adj_factor``,
     which carries today's factor intraday), so no ex-event data is needed from the node.
     """
@@ -161,10 +162,10 @@ def _fetch_realtime_ticks(client: NodeApiClient) -> dict[str, Any] | None:
         code = tick.get("stock_code")
         open_price = tick.get("open")
         last_price = tick.get("last_price")
-        if not code or not isinstance(open_price, (int, float)) or not isinstance(last_price, (int, float)):
+        if not code or not isinstance(last_price, (int, float)) or not math.isfinite(last_price) or last_price <= 0:
             continue
-        if open_price <= 0 or last_price <= 0:
-            continue
+        if not isinstance(open_price, (int, float)) or not math.isfinite(open_price) or open_price <= 0:
+            open_price = 0.0
         rows.append((str(code), float(open_price), float(last_price)))
     if not rows:
         return None
@@ -1377,6 +1378,7 @@ def realtime_positions(
     account: str,
     trader: str,
     data: DataAccess = Depends(get_data),
+    include_ranks: bool = False,
 ) -> dict[str, Any]:
     client = _node_api(data, account, trader)
     try:
@@ -1389,13 +1391,45 @@ def realtime_positions(
     for row in positions:
         if not row.get("name"):
             row["name"] = row.get("stock_name") or ""
-    classification_date = date.today().isoformat()
+    classification_date = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+    if include_ranks:
+        _attach_realtime_position_ranks(data, client, positions, classification_date)
     return {
         "positions": positions,
         "asset": payload.get("asset") or {},
         "classifications": _position_classifications(data, positions, classification_date),
         "classification_date": classification_date,
     }
+
+
+def _attach_realtime_position_ranks(
+    data: DataAccess,
+    client: NodeApiClient,
+    positions: list[dict[str, Any]],
+    trading_date: str,
+) -> None:
+    """Rank positions against the live signal day's full prediction universe."""
+    stock_codes = sorted({str(row["stock_code"]) for row in positions if row.get("stock_code")})
+    if not stock_codes:
+        return
+    try:
+        signal = client.get("/strategy/signals")
+        signal_date = signal.get("signal_date")
+        database = signal.get("predictions_database")
+        table = signal.get("predictions_table")
+        if not (signal_date and database and table):
+            return
+        ranks = data.clickhouse.query(
+            build_realtime_position_ranks_sql(database, table, signal_date, trading_date, stock_codes),
+        )
+    except (RuntimeError, ValueError):
+        return
+    ranks_by_code = {row["stock_code"]: row for row in ranks}
+    for row in positions:
+        rank_row = ranks_by_code.get(row.get("stock_code"), {})
+        for field in ("signal_rank", "actual_return_rank"):
+            rank = rank_row.get(field)
+            row[field] = int(rank) if rank is not None else None
 
 
 @app.get("/api/strategy/info")

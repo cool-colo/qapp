@@ -24,6 +24,22 @@ class HistoricalTick:
     ask_size: int
     previous_close: float
     open_price: float
+    last_price: float | None = None
+
+    @property
+    def has_depth(self) -> bool:
+        return self.kind == 'indicative' or self.bid_size > 0 or self.ask_size > 0
+
+    @property
+    def has_quote(self) -> bool:
+        return self.bid_price > 0 and self.ask_price > 0
+
+    def snapshot_fields(self):
+        price = self.bid_price if self.kind in {'indicative', 'auction', 'closing_auction'} else self.last_price
+        return {
+            'open': self.open_price, 'last_price': price, 'last_close': self.previous_close,
+            'open_int': 12 if self.kind == 'indicative' else 13, 'ts_event': self.ts_event,
+        }
 
 
 def continuous_session_index(clock_time: time) -> int | None:
@@ -90,6 +106,7 @@ class HistoricalTickDataProvider:
                         bid_size=int(raw["bid_size"]), ask_size=int(raw["ask_size"]),
                         previous_close=float(raw["previous_close"]),
                         open_price=float(raw["open_price"]),
+                        last_price=float(raw["bid_price"]),
                     )
                     prices = (tick.bid_price, tick.ask_price, tick.previous_close)
                     if (not all(math.isfinite(p) and p > 0 for p in prices)

@@ -338,12 +338,12 @@ class ReplanningTests(unittest.TestCase):
     def test_auto_trigger_in_backtest_cancels_pending_orders_then_uses_latest_prices(self):
         from backtests.data_providers.historical_ticks import HistoricalTick
         def rows_with_blocked_buy(rows):
-            result = [replace(r, ask_price=r.bid_price + .2) if r.kind == "quote" else r
+            result = [replace(r, ask_price=r.bid_price + .2, last_price=r.open_price) if r.kind == "quote" else r
                       for r in rows]
             for clock_time, price in (("14:30:01", 11), ("14:30:04", 11)):
                 ts = timestamp(f"2026-07-08 {clock_time}")
                 result.append(HistoricalTick("000001.SZ", "quote", ts, ts, price, price,
-                                             10000, 10000, 10, 10))
+                                             10000, 10000, 10, 10, last_price=price))
             return result
         engine, strategy, planner, _ = replay_fixture(auction_enabled=False, continuous=True,
                                                       transform_rows=rows_with_blocked_buy)
@@ -384,8 +384,10 @@ class ReplanningTests(unittest.TestCase):
         def add_limit_quotes(rows):
             quotes = []
             for ts in (start - 1_000_000_000, start, start + 4_000_000_000):
-                quotes.append(HistoricalTick("000001.SZ", "quote", ts, ts, 11, 11, 10000, 10000, 10, 10))
-                quotes.append(HistoricalTick("000002.SZ", "quote", ts, ts, 20, 20.01, 10000, 10000, 20, 20))
+                quotes.append(HistoricalTick("000001.SZ", "quote", ts, ts, 11, 11, 10000, 10000, 10, 10,
+                                             last_price=11))
+                quotes.append(HistoricalTick("000002.SZ", "quote", ts, ts, 20, 20.01, 10000, 10000, 20, 20,
+                                             last_price=20))
             return [*rows, *quotes]
 
         engine, strategy, planner, _ = replay_fixture(

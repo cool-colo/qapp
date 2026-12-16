@@ -10,6 +10,7 @@ from datetime import date
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
+from time import perf_counter
 from typing import Any
 
 import pandas as pd
@@ -54,14 +55,21 @@ from lives.snapshot_recorder import SnapshotRecorder  # noqa: E402
 from lives.snapshot_recorder import SnapshotRecorderConfig  # noqa: E402
 from market_data import DailyStockData  # noqa: E402
 from strategies.convergence import ConvergenceTrigger  # noqa: E402
+from strategies.execution_reconciliation import is_reconciliation_fill  # noqa: E402
 from strategies.model_prediction_targets import TargetModelPredictionsStrategy  # noqa: E402
 from strategies.model_prediction_targets import TargetModelPredictionsStrategyConfig  # noqa: E402
+from strategies.position_cost import CostFill  # noqa: E402
 from strategies.strategy_params import StrategyParams  # noqa: E402
+from strategies.target_quantities import DepthBookSnapshot  # noqa: E402
+from strategies.target_quantities import normalize_initial_last_closes  # noqa: E402
 from nautilus_trader.core.data import Data  # noqa: E402
 from nautilus_trader.model.data import Bar  # noqa: E402
 from nautilus_trader.model.data import CustomData  # noqa: E402
 from nautilus_trader.model.data import DataType  # noqa: E402
+from nautilus_trader.model.data import OrderBookDepth10  # noqa: E402
 from nautilus_trader.model.data import QuoteTick  # noqa: E402
+from nautilus_trader.model.enums import OrderSide  # noqa: E402
+from nautilus_trader.model.events import OrderFilled  # noqa: E402
 from nautilus_trader.model.identifiers import ClientId  # noqa: E402
 
 
@@ -115,6 +123,11 @@ class BacktestTargetModelPredictionsStrategy(TargetModelPredictionsStrategy):
         self.market_snapshots.configure_source(lambda: dict(self._replay_market_fields))
         self._replay_time_range: BacktestTimeRange | None = None
         self._auction_replay_module = None
+        self.streaming_tick_replay = None
+        self.replay_audit = None
+        self.quality = None
+        self.metrics = None
+        self._stream_cost_fills = {}
         self.exposure_replay_recorder = None
 
     def configure_replay_time_range(self, window: BacktestTimeRange) -> None:
@@ -164,10 +177,102 @@ class BacktestTargetModelPredictionsStrategy(TargetModelPredictionsStrategy):
 
     def on_start(self) -> None:
         super().on_start()
+        if self.streaming_tick_replay is not None:
+            self.streaming_tick_replay.configure_polling()
         self.subscribe_data(
             DataType(DailyPlanningEvent),
             client_id=PLANNING_CLIENT_ID,
         )
+
+    def archive_planning_attempt(self, attempt, plan=None) -> None:
+        if self.quality and attempt.trading_date in self.quality.rows:
+            self.quality.rows[attempt.trading_date]['planning_status'] = attempt.status
+        if self.replay_audit:
+            self.replay_audit.record('planning', self.clock.timestamp_ns(), attempt.payload(plan))
+        stream = self.streaming_tick_replay
+        if stream is None or stream.diagnostics is None:
+            super().archive_planning_attempt(attempt, plan)
+            return
+        if self._planning_attempt_persister is not None:
+            self._planning_attempt_persister(attempt, plan)
+        stream.diagnostics.archive_attempt(attempt, plan)
+
+    def on_order_pending_cancel(self, event) -> None:
+        if self.streaming_tick_replay:
+            self.streaming_tick_replay.schedule_settlement(event.ts_event, 'cancel')
+        super().on_order_pending_cancel(event)
+
+    def on_order_submitted(self, event) -> None:
+        if self.streaming_tick_replay:
+            self.streaming_tick_replay.schedule_settlement(event.ts_event, 'insert')
+        super().on_order_submitted(event)
+
+    def on_order_filled(self, event) -> None:
+        if self.metrics:
+            self.metrics.fills += 1
+        if self.replay_audit:
+            fields = type(event).to_dict(event)
+            self.replay_audit.record('fill', event.ts_event, {key: fields[key] for key in (
+                'client_order_id', 'instrument_id', 'order_side', 'last_qty', 'last_px', 'commission', 'ts_init')})
+        if self.streaming_tick_replay is not None and isinstance(event, OrderFilled):
+            diagnostics = self.streaming_tick_replay.diagnostics
+            if diagnostics is not None:
+                diagnostics.capture_fill(event)
+            order = self.cache.order(event.client_order_id)
+            day = self._event_trading_date(event.ts_event)
+            if order is not None and day is not None and not is_reconciliation_fill(event, order):
+                trade_id = str(event.trade_id)
+                iid = str(event.instrument_id)
+                self._stream_cost_fills.setdefault(iid, {})[day, trade_id] = CostFill(
+                    day, trade_id, event.ts_event, "buy" if event.order_side == OrderSide.BUY else "sell",
+                    event.last_qty.as_decimal(), event.last_px.as_decimal(),
+                )
+        super().on_order_filled(event)
+
+    def _record_target(self, *args, **kwargs):
+        super()._record_target(*args, **kwargs)
+        if self.replay_audit:
+            event = self.target_events[-1]
+            self.replay_audit.record('target', self.clock.timestamp_ns(), {
+                'instrument_id': event.instrument_id, 'quantity': event.target_qty,
+                'current': event.current_qty, 'version': event.extra['target_version'], 'reason': event.reason,
+            })
+
+    def _roll_trading_day(self, trading_date):
+        if self._trading_day != trading_date and self.quality and trading_date in self.quality.rows:
+            if self.metrics:
+                self.metrics.end_day(self)
+                self.metrics.begin_day(trading_date)
+            held = self._held_quantities()
+            self.quality.enter(trading_date, {self._stock_code_for_instrument(iid) for iid in held})
+            if self.replay_audit:
+                self.replay_audit.record('session', pd.Timestamp(trading_date, tz='Asia/Shanghai').value,
+                                         dict(holdings=held, trading_date=trading_date))
+        super()._roll_trading_day(trading_date)
+
+    def on_stop(self):
+        if self.metrics:
+            self.metrics.end_day(self)
+        super().on_stop()
+
+    def _backtest_cost_fills(self, trading_date, held_instruments):
+        if self.streaming_tick_replay is None:
+            return super()._backtest_cost_fills(trading_date, held_instruments)
+        return {
+            iid: [fill for fill in self._stream_cost_fills.get(iid, {}).values()
+                  if fill.trade_date <= trading_date]
+            for iid in held_instruments
+        }
+
+    def prune_stream_cost_history(self, trading_date) -> None:
+        for iid, points in self._backtest_position_checkpoints.items():
+            flat = max((day for day, point in points.items()
+                        if point.quantity == 0 and day < trading_date), default=None)
+            if flat is None:
+                continue
+            self._backtest_position_checkpoints[iid] = {day: point for day, point in points.items() if day >= flat}
+            fills = self._stream_cost_fills.get(iid, {})
+            self._stream_cost_fills[iid] = {key: fill for key, fill in fills.items() if fill.trade_date > flat}
 
     def _start_full_tick_refresh(self) -> None:
         # The historical full-tick equivalent arrives in DailyPlanningEvent.
@@ -181,22 +286,36 @@ class BacktestTargetModelPredictionsStrategy(TargetModelPredictionsStrategy):
             # Daily-bar execution has no historical depth stream.
             return
         super()._refresh_order_book_depth_subscriptions(quantities)
+        if self.streaming_tick_replay is not None:
+            self.streaming_tick_replay.warm_targets(quantities)
 
     def _wait_for_order_book_depth_subscriptions(self) -> None:
         # Historical depth is dispatched synchronously by the replay engine.
         return
 
+    def execute_opening_auction(self, exposure_tolerance: Decimal) -> bool:
+        stream = self.streaming_tick_replay
+        if stream is not None and self._within_auction_submit_time():
+            # Previously untracked targets may have received no depth since planning.
+            # Seed the strategy's price reference without publishing a matching event.
+            for row in stream.missing_auction_depth():
+                iid = str(stream.instruments[row.symbol].id)
+                levels = ((row.bid_price, row.bid_size),) if row.bid_size else ()
+                self._depth_books[iid] = DepthBookSnapshot(
+                    bids=levels, asks=levels, ts_event=row.ts_event, ts_init=row.ts_init,
+                    indicative_price_without_volume=None if levels else row.bid_price,
+                )
+        return super().execute_opening_auction(exposure_tolerance)
+
     def on_data(self, data: Data) -> None:
         if not isinstance(data, DailyPlanningEvent):
             return
         self._roll_trading_day(data.trading_date)
-        self.refresh_target_instruments(
-            instrument_ids=[],
-            bar_types={},
-            last_closes=data.previous_closes,
-            subscribe_new_bars=False,
-        )
-        self.apply_full_tick_snapshot(data.full_tick_snapshot, "backtest_planning")
+        if self.metrics and not data.opening_auction_snapshot:
+            self.metrics.ticks += len(data.full_tick_snapshot)
+        self._last_close.update(normalize_initial_last_closes(data.previous_closes))
+        if data.full_tick_snapshot or self.streaming_tick_replay is None:
+            self.apply_full_tick_snapshot(data.full_tick_snapshot, "backtest_planning")
         if self._replay_market_day != data.trading_date:
             self._replay_market_fields = {}
             self._replay_market_day = data.trading_date
@@ -205,12 +324,24 @@ class BacktestTargetModelPredictionsStrategy(TargetModelPredictionsStrategy):
             self._process_trading_day_once(data.trading_date, "planning_event")
 
     def on_quote_tick(self, tick: QuoteTick) -> None:
+        if self.replay_audit and self.replay_audit.optimizer.failure:
+            raise ValueError(self.replay_audit.optimizer.failure)
         super().on_quote_tick(tick)
         self._converge_to_target(
             current_date=bar_trading_date(tick, self.config.timezone_name),
             trigger=ConvergenceTrigger.ORDER_BOOK_DEPTH,
             ts_event=int(tick.ts_event),
         )
+
+    def _within_pre_open_quote_log_window(self) -> bool:
+        return self.streaming_tick_replay is None and super()._within_pre_open_quote_log_window()
+
+    def _log_depth_event_probe(self, depth: OrderBookDepth10, ts_event: int) -> None:
+        if self.streaming_tick_replay is None:
+            super()._log_depth_event_probe(depth, ts_event)
+
+    def _should_log_order_book_depth_sample(self, depth: OrderBookDepth10) -> bool:
+        return self.streaming_tick_replay is None and super()._should_log_order_book_depth_sample(depth)
 
 
 class BacktestTargetPlanRecorder(SnapshotRecorder):
@@ -302,6 +433,13 @@ def parse_args() -> argparse.Namespace:
                         help="Historical auction/quote CSV; enables tick replay instead of synthetic daily fills.")
     parser.add_argument("--tick-data-latency-ms", type=float, default=0.0,
                         help="Simulated receive delay for RiceQuant exchange timestamps; ingest time is not receive time.")
+    parser.add_argument("--tick-streaming", action="store_true",
+                        help="Stream ClickHouse ticks in bounded batches with on-demand planning snapshots.")
+    parser.add_argument("--tick-stream-universe", choices=("active", "all"))
+    parser.add_argument("--replay-audit", action="store_true")
+    parser.add_argument("--replay-optimizer-from", type=Path)
+    parser.add_argument("--tick-batch-minutes", type=int,
+                        help="Maximum query batch duration for --tick-streaming.")
     parser.add_argument("--compare-auction", action="store_true",
                         help="Run a second tick replay with auction execution disabled and report comparison.")
     parser.add_argument("--auction-participation-rate", type=float, default=0.01)
@@ -330,6 +468,22 @@ def parse_args() -> argparse.Namespace:
         args.minimum_commission = params.auction_minimum_fee
     if args.tick_file and args.tick_table:
         parser.error("select only one tick source: --tick-file or --tick-table")
+    if args.tick_streaming and not args.tick_table:
+        parser.error("--tick-streaming requires --tick-table")
+    if args.tick_streaming and args.exchange_timezone != "Asia/Shanghai":
+        parser.error("--tick-streaming requires Asia/Shanghai exchange timezone")
+    if not args.tick_streaming and (args.tick_stream_universe or args.tick_batch_minutes is not None):
+        parser.error("--tick-stream-universe and --tick-batch-minutes require --tick-streaming")
+    args.tick_stream_universe = args.tick_stream_universe or "active"
+    if args.tick_batch_minutes is None:
+        args.tick_batch_minutes = 60
+    if args.replay_optimizer_from and not args.replay_audit:
+        parser.error("--replay-optimizer-from requires --replay-audit")
+    if args.replay_audit and (not args.tick_table or not args.report_dir or args.write_results
+                              or args.compare_auction or params.risk_manager_mode != 'backtest'):
+        parser.error("--replay-audit requires --tick-table, --report-dir, backtest optimizer, no comparison or DB writes")
+    if args.tick_batch_minutes <= 0:
+        parser.error("--tick-batch-minutes must be positive")
     try:
         time_range = BacktestTimeRange.parse(args.start, args.end, args.exchange_timezone,
                                             daily_window=args.daily_window)
@@ -572,7 +726,8 @@ def prepare_backtest_event_data(
     return planning_events, heartbeats, normalized_bars
 
 
-def prepare_tick_replay_event_data(args, rows, instruments_by_stock, *, auction_start_time="09:24:01"):
+def prepare_tick_replay_event_data(args, rows, instruments_by_stock, *, auction_start_time="09:24:01",
+                                   capture_auction=True):
     from backtests.data_providers.historical_ticks import validate_final_auction_results
 
     validate_final_auction_results(rows, args.exchange_timezone)
@@ -583,39 +738,31 @@ def prepare_tick_replay_event_data(args, rows, instruments_by_stock, *, auction_
         instrument = instruments_by_stock[row.symbol]
         trading_date = pd.Timestamp(row.ts_event, unit="ns", tz="UTC").tz_convert(
             args.exchange_timezone).date()
-        quotes.append(QuoteTick(
-            instrument.id, instrument.make_price(row.bid_price), instrument.make_price(row.ask_price),
-            instrument.make_qty(row.bid_size), instrument.make_qty(row.ask_size),
-            row.ts_event, row.ts_init,
-        ))
+        if row.has_quote:
+            quotes.append(QuoteTick(
+                instrument.id, instrument.make_price(row.bid_price), instrument.make_price(row.ask_price),
+                instrument.make_qty(row.bid_size), instrument.make_qty(row.ask_size),
+                row.ts_event, row.ts_init,
+            ))
         # Apply all observations received together before daily planning. A
         # per-symbol event would freeze a plan with only the first actual open.
         key = (row.ts_init, trading_date)
         batch = batches.setdefault(key, dict(snapshot={}, previous_closes={},
                                              ts_event=0, allow_planning=False))
-        batch["snapshot"][str(instrument.id)] = {
-            "open": row.open_price, "last_price": row.bid_price,
-            "last_close": row.previous_close,
-            "open_int": 12 if row.kind == "indicative" else 13,
-            "ts_event": row.ts_event,
-        }
+        batch["snapshot"][str(instrument.id)] = row.snapshot_fields()
         batch["previous_closes"][str(instrument.id)] = row.previous_close
         batch["ts_event"] = max(batch["ts_event"], row.ts_event)
-        batch["allow_planning"] |= row.kind != "indicative"
+        batch["allow_planning"] |= row.kind != "indicative" and row.open_price > 0
     # Only planning captures a complete batch. Execution uses cached references
     # and subscribed depth, driven by the same strategy timer as live trading.
     daily_latest = {}
-    for row in sorted(rows, key=lambda r: (r.ts_init, r.symbol, r.ts_event)):
+    auction_rows = sorted(rows, key=lambda r: (r.ts_init, r.symbol, r.ts_event)) if capture_auction else ()
+    for row in auction_rows:
         day = pd.Timestamp(row.ts_init, unit="ns", tz="UTC").tz_convert(args.exchange_timezone).date()
         capture_ns = exchange_timestamp_ns(day, auction_start_time, args.exchange_timezone)
         latest = daily_latest.setdefault(day, {})
         if row.ts_init <= capture_ns and row.ts_event <= capture_ns:
-            latest[str(instruments_by_stock[row.symbol].id)] = {
-                "open": row.open_price, "last_price": row.bid_price,
-                "last_close": row.previous_close,
-                "open_int": 12 if row.kind == "indicative" else 13,
-                "ts_event": row.ts_event,
-            }
+            latest[str(instruments_by_stock[row.symbol].id)] = row.snapshot_fields()
     for day, snapshot in sorted(daily_latest.items()):
         capture_ns = exchange_timestamp_ns(day, auction_start_time, args.exchange_timezone)
         event = DailyPlanningEvent(
@@ -633,38 +780,62 @@ def prepare_tick_replay_event_data(args, rows, instruments_by_stock, *, auction_
     return events, quotes
 
 
-def run_engine(engine, args) -> None:
+def run_engine(engine, args, *, stream=None) -> None:
     """Bound both replay data and engine timers by the requested datetime range."""
     time_range = BacktestTimeRange.parse(args.start, args.end, args.exchange_timezone,
                                         daily_window=args.daily_window)
-    if (args.tick_file or args.tick_table) and (time_range.has_time or args.daily_window):
+    if stream is not None:
+        from time import perf_counter
+        from backtests.target_model_predictions.streaming_ticks import boundary
+        start = time_range.sessions[0][0].value
+        began = perf_counter()
+        try:
+            engine.add_data([boundary(start)], client_id=PLANNING_CLIENT_ID)
+            engine.add_data_iterator("qapp_tick_stream", stream.events(start))
+            engine.run(start=start, end=stream.end_ns - 1, streaming=True)
+            engine.end()
+            if stream.diagnostics is not None:
+                stream.diagnostics.flush()
+        finally:
+            stream.close()
+            stream.write_metrics(began, perf_counter() - began)
+        return
+    if args.tick_file or args.tick_table:
+        from backtests.target_model_predictions.streaming_ticks import boundary
         # Nautilus includes its end timestamp; the CLI interval excludes it.
         lower, upper = time_range.sessions[0][0], time_range.sessions[-1][1]
+        strategy, = engine.trader.strategies()
+        deadlines = strategy._auction_replay_module.expirations
+        markers = [boundary(stamp) for stamp in deadlines if lower.value <= stamp < upper.value - 1]
+        markers.append(boundary(upper.value - 1))
+        engine.add_data(markers, client_id=PLANNING_CLIENT_ID)
         engine.run(start=lower.value, end=upper.value - 1)
     else:
         engine.run()
 
 
-def prepare_tick_replay_depth_data(rows, instruments_by_stock):
+def prepare_tick_replay_depth_data(rows, instruments_by_stock, *, sequence_start=1):
     """Construct a one-level simulated book from ordinary ticks, without L2 data."""
-    from nautilus_trader.model.data import BookOrder, OrderBookDepth10
+    from nautilus_trader.model.data import NULL_ORDER, BookOrder, OrderBookDepth10
     from nautilus_trader.model.enums import OrderSide
 
     depths = []
-    for sequence, row in enumerate(rows, 1):
+    for sequence, row in enumerate(rows, sequence_start):
+        if not row.has_depth:
+            continue
         instrument = instruments_by_stock[row.symbol]
+        bid = BookOrder(OrderSide.BUY, instrument.make_price(row.bid_price),
+                        instrument.make_qty(row.bid_size), 1) if row.bid_size or row.kind == 'indicative' else NULL_ORDER
+        ask = BookOrder(OrderSide.SELL, instrument.make_price(row.ask_price),
+                        instrument.make_qty(row.ask_size), 2) if row.ask_size or row.kind == 'indicative' else NULL_ORDER
         depths.append(OrderBookDepth10(
-            instrument.id,
-            [BookOrder(OrderSide.BUY, instrument.make_price(row.bid_price),
-                       instrument.make_qty(row.bid_size), 1)],
-            [BookOrder(OrderSide.SELL, instrument.make_price(row.ask_price),
-                       instrument.make_qty(row.ask_size), 2)],
-            [1], [1], 0, sequence, row.ts_event, row.ts_init,
+            instrument.id, [bid], [ask], [int(bid is not NULL_ORDER)], [int(ask is not NULL_ORDER)],
+            0, sequence, row.ts_event, row.ts_init,
         ))
     return depths
 
 
-def load_tick_replay_data(args, bundle, bars_by_stock):
+def load_tick_replay_data(args, bundle, bars_by_stock, provider=None):
     if args.exchange_timezone != "Asia/Shanghai":
         raise ValueError("A-share tick replay requires Asia/Shanghai exchange timezone")
     symbols = {
@@ -673,9 +844,9 @@ def load_tick_replay_data(args, bundle, bars_by_stock):
     }
     if args.tick_table:
         from backtests.data_providers.ricequant_ticks import ClickHouseRicequantTickDataProvider
-        return ClickHouseRicequantTickDataProvider(
-            build_connection(args), args.tick_table, args.tick_data_latency_ms,
-        ).load(start=args.start, end=args.end, symbols=symbols, daily_window=args.daily_window)
+        provider = provider or ClickHouseRicequantTickDataProvider(
+            build_connection(args), args.tick_table, args.tick_data_latency_ms)
+        return provider.load(start=args.start, end=args.end, symbols=symbols, daily_window=args.daily_window)
     from backtests.data_providers.historical_ticks import HistoricalTickDataProvider
     return HistoricalTickDataProvider().load(
         args.tick_file, start=args.start, end=args.end, symbols=symbols,
@@ -689,13 +860,14 @@ def build_engine(
     bar_types: dict[str, Any],
     bars_by_stock: dict[str, list[Any]],
     daily_stock_data: tuple[DailyStockData, ...],
-    *, auction_enabled: bool | None = None,
+    *, auction_enabled: bool | None = None, streaming: bool = False, provider=None,
 ) -> tuple[Any, BacktestTargetModelPredictionsStrategy, dict[str, list[Bar]]]:
     from nautilus_trader.adapters.qmt.common import parse_equity
     from nautilus_trader.adapters.qmt.common import qmt_symbol_to_instrument_id
     from nautilus_trader.adapters.qmt.constants import QMT_VENUE
     from nautilus_trader.backtest.config import BacktestEngineConfig
     from nautilus_trader.backtest.engine import BacktestEngine
+    from nautilus_trader.cache.config import CacheConfig
     from nautilus_trader.config import LoggingConfig
     from nautilus_trader.config import RiskEngineConfig
     from nautilus_trader.model.currencies import CNY
@@ -720,6 +892,8 @@ def build_engine(
             trader_id=TraderId(args.trader_id),
             logging=LoggingConfig(log_level=args.log_level),
             risk_engine=RiskEngineConfig(bypass=True),
+            cache=CacheConfig(drop_instruments_on_reset=False, tick_capacity=1) if streaming
+            else CacheConfig(drop_instruments_on_reset=False),
         ),
     )
     params.log(engine.logger, source=args.config)
@@ -733,9 +907,10 @@ def build_engine(
         from backtests.target_model_predictions.auction_simulation import AShareReplayFeeModel
         from nautilus_trader.backtest.models import LatencyModel
 
-        historical_ticks = load_tick_replay_data(args, bundle, bars_by_stock)
+        historical_ticks = [] if streaming else load_tick_replay_data(args, bundle, bars_by_stock, provider)
         replay_model = AuctionReplayFillModel(engine.kernel.clock.timestamp_ns,
                                              args.auction_participation_rate)
+        replay_model.bounded = streaming
         rows = {(str(qmt_symbol_to_instrument_id(row.symbol)), row.ts_init): row
                 for row in historical_ticks}
         if len(rows) != len(historical_ticks):
@@ -810,19 +985,16 @@ def build_engine(
         planning_events = [event for event in planning_events if time_range.contains(event.ts_init)]
         # Daily bars are retained solely for independent closing valuation.
         execution_bars_by_stock = bars_by_stock
-    execution_bars = [
-        bar
-        for stock_code in loaded_stock_codes
-        for bar in execution_bars_by_stock[stock_code]
-    ]
-    if historical_ticks is not None:
-        engine.add_data(prepare_tick_replay_depth_data(historical_ticks, instruments_by_stock), sort=False)
+    if historical_ticks:
+        depths = prepare_tick_replay_depth_data(historical_ticks, instruments_by_stock)
+        if depths:
+            engine.add_data(depths, sort=False)
     if heartbeats:
         engine.add_data(heartbeats, sort=False)
     if planning_events:
         engine.add_data(planning_events, client_id=PLANNING_CLIENT_ID, sort=False)
     if historical_ticks is None:
-        engine.add_data(execution_bars, sort=False)
+        engine.add_data([bar for code in loaded_stock_codes for bar in execution_bars_by_stock[code]], sort=False)
     engine.sort_data()
 
     strategy = BacktestTargetModelPredictionsStrategy(
@@ -923,6 +1095,40 @@ def build_engine(
         from backtests.target_model_predictions.exposure_reporting import ExposureReplayRecorder
         strategy.exposure_replay_recorder = ExposureReplayRecorder(strategy, time_range)
         engine.add_actor(strategy.exposure_replay_recorder)
+    if streaming:
+        from backtests.data_providers.ricequant_ticks import ClickHouseRicequantTickDataProvider
+        from backtests.target_model_predictions.streaming_ticks import StreamingMarketSnapshots
+        from backtests.target_model_predictions.streaming_ticks import StreamingPlanningContextBuilder
+        from backtests.target_model_predictions.streaming_ticks import StreamingTickReplay
+        from backtests.target_model_predictions.replay_diagnostics import ReplayDiagnostics
+        from trading_orchestration.adapters.market_runtime import NautilusMarketRuntime
+        strategy.streaming_tick_replay = stream = StreamingTickReplay(
+            host=strategy,
+            provider=provider or ClickHouseRicequantTickDataProvider(
+                build_connection(args), args.tick_table, args.tick_data_latency_ms),
+            time_range=time_range, minutes=args.tick_batch_minutes, instruments=instruments_by_stock,
+            days=bundle.trading_dates, module=replay_module, report_dir=args.report_dir,
+            event_batch=lambda ticks: prepare_tick_replay_event_data(
+                args, ticks, instruments_by_stock, capture_auction=False),
+            planning_event=lambda day, stamp, plan: CustomData(
+                DataType(DailyPlanningEvent), DailyPlanningEvent(day, {}, {}, stamp, stamp, allow_planning=plan)),
+            depth_batch=lambda ticks: prepare_tick_replay_depth_data(
+                ticks, instruments_by_stock, sequence_start=stream.next_sequence),
+            universe=args.tick_stream_universe,
+            cancel_ns=int(args.cancel_latency_ms * 1e6), insert_ns=int(args.submission_latency_ms * 1e6),
+            replay_symbols={signal.stock_code for signals in bundle.signals_by_date.values()
+                            for signal in signals if signal.stock_code in instruments_by_stock},
+        )
+        strategy.market_snapshots = StreamingMarketSnapshots(
+            strategy.config, NautilusMarketRuntime(strategy), stream)
+        strategy.planning_context_builder = StreamingPlanningContextBuilder(strategy, stream)
+        strategy.orchestration.publish_operator_state = False
+        if args.report_dir and not args.write_results:
+            stream.diagnostics = ReplayDiagnostics(args.report_dir, strategy, REPORT_PROCESSOR.format_report_frame, {
+                "signal_events": ("signals", strategy_signal_frame),
+                "target_events": ("targets", strategy_target_frame),
+                "order_events": ("strategy_orders", strategy_order_frame),
+            })
     engine.add_strategy(strategy)
     return engine, strategy, execution_bars_by_stock
 
@@ -1261,9 +1467,17 @@ def build_complete_report(
     strategy: TargetModelPredictionsStrategy,
     bars_by_stock: dict[str, list[Any]],
 ) -> dict[str, pd.DataFrame]:
-    raw_reports = REPORT_PROCESSOR.raw_engine_reports(engine)
-    if strategy._auction_replay_model is not None:
-        raw_reports["fills"] = engine.trader.generate_fills_report()
+    stream = strategy.streaming_tick_replay
+    diagnostics = None if stream is None else stream.diagnostics
+    if strategy._auction_replay_model is None:
+        raw_reports = REPORT_PROCESSOR.raw_engine_reports(engine)
+    else:
+        from nautilus_trader.adapters.qmt.constants import QMT_VENUE
+        raw_reports = {
+            "engine_cash_ledger": safe_report(lambda: engine.trader.generate_account_report(QMT_VENUE)),
+            "positions": safe_report(engine.trader.generate_positions_report),
+            "fills": engine.trader.generate_fills_report(),
+        }
     fills_report = raw_reports["fills"]
     daily_portfolio, daily_positions = reconstruct_daily_portfolio(
         args=args,
@@ -1271,18 +1485,25 @@ def build_complete_report(
         fills_report=fills_report,
         bars_by_stock=bars_by_stock,
     )
+    if strategy.replay_audit:
+        strategy.replay_audit.finish(daily_portfolio, daily_positions)
     replay_reports = {}
     if strategy._auction_replay_model is not None:
         from backtests.target_model_predictions.auction_simulation import auction_execution_report
         replay_reports["auction_execution"] = auction_execution_report(
-            engine, strategy, strategy._auction_replay_model)
+            engine, strategy, strategy._auction_replay_model, fills=fills_report)
         if strategy._auction_replay_module is not None:
             replay_reports['market_session_expirations'] = pd.DataFrame(
                 strategy._auction_replay_module.expiration_events)
         if strategy.exposure_replay_recorder is not None:
             from backtests.target_model_predictions.exposure_reporting import exposure_replay_reports
             replay_reports.update(exposure_replay_reports(
-                strategy, strategy.exposure_replay_recorder.rows, fills_report))
+                strategy, strategy.exposure_replay_recorder.rows, fills_report, diagnostics=diagnostics))
+    strategy_reports = {} if diagnostics is not None else {
+        "signals": strategy_signal_frame(strategy),
+        "targets": strategy_target_frame(strategy),
+        "strategy_orders": strategy_order_frame(strategy),
+    }
     return REPORT_PROCESSOR.complete_report(
         engine=engine,
         daily_portfolio=daily_portfolio,
@@ -1290,9 +1511,7 @@ def build_complete_report(
         raw_reports=raw_reports,
         extra_reports={
             **replay_reports,
-            "signals": strategy_signal_frame(strategy),
-            "targets": strategy_target_frame(strategy),
-            "strategy_orders": strategy_order_frame(strategy),
+            **strategy_reports,
         },
     )
 
@@ -1309,8 +1528,8 @@ def reconstruct_daily_portfolio(
     avg_costs: dict[str, Decimal] = {}
     last_prices: dict[str, Decimal] = {}
     cash = Decimal(str(args.starting_cash))
-    initial_cash = Decimal(str(args.starting_cash)) or Decimal("1")
-    previous_total: Decimal | None = None
+    initial_cash = cash or Decimal("1")
+    previous_total = cash
     high_water = Decimal("0")
     portfolio_rows: list[dict[str, Any]] = []
     position_rows: list[dict[str, Any]] = []
@@ -1371,7 +1590,7 @@ def reconstruct_daily_portfolio(
 
         total_equity = cash + market_value
         high_water = max(high_water, total_equity)
-        daily_return = Decimal("0") if previous_total in (None, Decimal("0")) else total_equity / previous_total - 1
+        daily_return = Decimal("0") if previous_total == 0 else total_equity / previous_total - 1
         net_value = total_equity / initial_cash
         cum_return = net_value - 1
         drawdown = Decimal("0") if high_water == 0 else total_equity / high_water - 1
@@ -1559,13 +1778,19 @@ def side_text(value: Any) -> str:
 
 
 def main() -> None:
+    started = perf_counter()
     args = parse_args()
     params = StrategyParams.from_yaml(args.config)
     connection = build_connection(args)
-    prediction_provider = ClickHouseModelPredictionDataProvider(connection)
+    prediction_provider = ClickHouseModelPredictionDataProvider(
+        connection, metadata_asof=BacktestTimeRange.parse(args.start, args.end).start_date if args.tick_table else None)
     history_days = max(int(params.consecutive_up_limit_days) - 1, 0)
     request = build_prediction_request(args, trading_history_days=history_days)
     bundle = prediction_provider.load(request)
+    if args.tick_table and params.min_listed_days > 0:
+        missing = sorted(set(bundle.universe) - bundle.listed_dates.keys())
+        if missing:
+            raise ValueError(f'Missing listing dates with min_listed_days enabled: {missing}')
     print(
         "Loaded prediction data: "
         f"prediction_rows={bundle.prediction_rows} selected_rows={bundle.selected_rows} "
@@ -1589,8 +1814,27 @@ def main() -> None:
         start_date=min(bundle.trading_dates),
         end_date=BacktestTimeRange.parse(args.start, args.end, args.exchange_timezone).end_date,
     )
+    if args.tick_streaming and not args.report_dir and not args.write_results:
+        args.report_dir = str(Path('output') / f'tick-streaming-{experiment_id()}')
+    provider = quality = metrics = None
+    if args.tick_table:
+        from backtests.data_providers.ricequant_ticks import ClickHouseRicequantTickDataProvider
+        from backtests.target_model_predictions.replay_data_quality import check_sessions
+        from backtests.target_model_predictions.replay_metrics import ReplayMetrics
+        window = BacktestTimeRange.parse(args.start, args.end, args.exchange_timezone, daily_window=args.daily_window)
+        provider = ClickHouseRicequantTickDataProvider(connection, args.tick_table, args.tick_data_latency_ms)
+        if args.report_dir:
+            metrics = ReplayMetrics(args.report_dir, started)
+            provider.client.response_observer = metrics.response
+        quality = check_sessions(provider, bundle, set(bars_by_stock), window, args.report_dir)
+        if args.replay_audit:
+            from backtests.target_model_predictions.replay_audit import input_digest, record_input_digest
+            digest = input_digest(bundle, bars_by_stock, daily_stock_data, quality)
+            record_input_digest(args.report_dir, digest, args.replay_optimizer_from)
+        for day, row in quality.rows.items():
+            print(f"Tick preflight {day}: {row['tick_count']} usable ticks; {row['data_quality']}")
     if args.load_only:
-        if args.tick_file or args.tick_table:
+        if args.tick_file:
             ticks = load_tick_replay_data(args, bundle, bars_by_stock)
             print(f"Loaded {len(ticks)} usable historical ticks for "
                   f"{len({tick.symbol for tick in ticks})} instruments; "
@@ -1610,6 +1854,8 @@ def main() -> None:
         bar_types,
         bars_by_stock,
         daily_stock_data,
+        streaming=args.tick_streaming,
+        provider=provider,
     )
     target_plan_writer = configure_target_plan_persistence(
         args,
@@ -1618,7 +1864,16 @@ def main() -> None:
         experiment_id_value,
     )
     try:
-        run_engine(engine, args)
+        strategy.metrics = metrics
+        strategy.quality = quality
+        if args.replay_audit:
+            from backtests.target_model_predictions.replay_audit import ReplayAudit
+            strategy.replay_audit = ReplayAudit(strategy, args.report_dir, args.replay_optimizer_from)
+        if metrics:
+            metrics.phase('preparation')
+        run_engine(engine, args, stream=strategy.streaming_tick_replay)
+        if metrics:
+            metrics.phase('engine')
         complete_report = build_complete_report(
             args,
             engine,
@@ -1626,11 +1881,16 @@ def main() -> None:
             execution_bars_by_stock,
         )
         if args.compare_auction:
+            baseline_args = args
+            if args.tick_streaming and args.report_dir:
+                baseline_args = argparse.Namespace(**vars(args))
+                baseline_args.report_dir = str(Path(args.report_dir) / "continuous_only_stream")
             baseline_engine, baseline_strategy, baseline_bars = build_engine(
-                args, bundle, bar_types, bars_by_stock, daily_stock_data, auction_enabled=False,
+                baseline_args, bundle, bar_types, bars_by_stock, daily_stock_data, auction_enabled=False,
+                streaming=args.tick_streaming,
             )
             try:
-                run_engine(baseline_engine, args)
+                run_engine(baseline_engine, baseline_args, stream=baseline_strategy.streaming_tick_replay)
                 baseline_report = build_complete_report(args, baseline_engine, baseline_strategy, baseline_bars)
                 combined = []
                 for label, report in [("auction", complete_report), ("continuous_only", baseline_report)]:
@@ -1651,8 +1911,13 @@ def main() -> None:
                 complete_report["auction_comparison"] = pd.DataFrame(combined)
                 complete_report["continuous_only_daily_portfolio"] = baseline_report["daily_portfolio"]
             finally:
+                if (baseline_strategy.streaming_tick_replay is not None
+                        and baseline_strategy.streaming_tick_replay.diagnostics is not None):
+                    baseline_strategy.streaming_tick_replay.diagnostics.close()
                 baseline_engine.dispose()
         complete_report = apply_benchmark_to_reports(args, connection, complete_report)
+        if metrics:
+            metrics.phase('reports')
         tearsheet_path = REPORT_PROCESSOR.write_tearsheet(args, engine, complete_report)
         if tearsheet_path:
             print(f"tearsheet written: {tearsheet_path}")
@@ -1660,20 +1925,31 @@ def main() -> None:
             print_reports(engine, complete_report)
         if args.report_dir:
             write_report_dir(args.report_dir, complete_report)
+            if strategy.streaming_tick_replay is not None and strategy.streaming_tick_replay.diagnostics is not None:
+                strategy.streaming_tick_replay.diagnostics.export(args.report_dir)
             print(f"complete report written: {args.report_dir}")
         if writer is not None:
             write_result_records(writer, experiment_id_value, engine, strategy, complete_report)
             writer.finalize_experiment(experiment_id_value, finished_at=datetime.now())
             print(f"result persisted: experiment_id={experiment_id_value}")
+        if metrics:
+            metrics.phase('export')
+            metrics.save(strategy.streaming_tick_replay)
     except Exception as exc:
         if writer is not None:
             writer.fail_experiment(experiment_id_value, str(exc), finished_at=datetime.now())
         raise
     finally:
+        if quality:
+            quality.save()
+        if strategy.replay_audit:
+            strategy.replay_audit.close()
         if writer is not None:
             writer.close()
         if target_plan_writer is not None:
             target_plan_writer.close()
+        if strategy.streaming_tick_replay is not None and strategy.streaming_tick_replay.diagnostics is not None:
+            strategy.streaming_tick_replay.diagnostics.close()
         engine.dispose()
 
 

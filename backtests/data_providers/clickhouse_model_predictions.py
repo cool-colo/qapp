@@ -28,7 +28,8 @@ class ClickHouseModelPredictionDataProvider(ModelPredictionDataProvider):
     specific conversion belongs in the backtest or live runner.
     """
 
-    def __init__(self, connection: ClickHouseConnectionConfig) -> None:
+    def __init__(self, connection: ClickHouseConnectionConfig, *, metadata_asof: date | None = None) -> None:
+        self.metadata_asof = metadata_asof
         self.connection = connection
         self._client = ClickHouseBarDataProvider(connection, ClickHouseBarSchema())
 
@@ -201,17 +202,34 @@ ORDER BY date, score DESC
         end_date: date,
     ) -> tuple[dict[str, date], dict[str, str]]:
         values = ", ".join(quote_literal(code) for code in stock_codes)
+        validity = ''
+        listing_dates = {}
+        if self.metadata_asof is not None:
+            listings = self._fetch(ensure_json_each_row(f"""
+SELECT source_code AS stock_code, min(list_date) AS first_listing, max(list_date) AS last_listing
+FROM dwd_security_master
+WHERE instrument_type = 'stock' AND source_code IN ({values})
+  AND list_date <= toDate({quote_literal(end_date.isoformat())})
+GROUP BY source_code
+"""))
+            for row in listings:
+                if row['first_listing'] != row['last_listing']:
+                    raise ValueError(f"Ambiguous listing date for {row['stock_code']}")
+                listing_dates[normalize_stock_code(row['stock_code'])] = pd.Timestamp(row['first_listing']).date()
+            stamp = quote_literal(self.metadata_asof.isoformat() + ' 00:00:00')
+            validity = f'AND sys_from <= {stamp} AND sys_to > {stamp} AND available_trade_date <= toDate({stamp})'
         sql = f"""
 SELECT source_code AS stock_code, instrument_name AS name, list_date, delist_date, event_date
 FROM dwd_security_master
 WHERE instrument_type = 'stock'
   AND source_code IN ({values})
+  {validity}
 ORDER BY stock_code, event_date
 """
         rows = self._fetch(ensure_json_each_row(sql))
         frame = pd.DataFrame(rows)
         if frame.empty:
-            return {}, {}
+            return listing_dates, {}
         frame["stock_code"] = frame["stock_code"].map(normalize_stock_code)
         frame["list_date"] = pd.to_datetime(frame["list_date"], errors="coerce")
         frame["delist_date"] = pd.to_datetime(frame["delist_date"], errors="coerce")
@@ -232,7 +250,7 @@ ORDER BY stock_code, event_date
             row.stock_code: "" if pd.isna(row.name) else str(row.name)
             for row in frame.itertuples()
         }
-        return listed_dates, names
+        return (listing_dates if self.metadata_asof is not None else listed_dates), names
 
     def _st_dates(self, stock_codes: list[str], start_date: date, end_date: date) -> dict[date, set[str]]:
         values = ", ".join(quote_literal(code) for code in stock_codes)

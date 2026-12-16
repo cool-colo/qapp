@@ -243,6 +243,12 @@ The node's `X-Control-Token` stays server-side. `GET /api/accounts` returns a
 `has_node_api` flag per account so the UI enables the 实时信息 / 交易管理 tabs only for
 accounts that have a node configured.
 
+Realtime positions can include ranks within the active signal day's prediction
+universe. On the positions tab, ClickHouse ranks model scores and percentage
+returns from the session's opening price to the latest RiceQuant minute price.
+Equal returns share a rank. Only the requested positions' ranks are returned. Stocks without
+a valid opening and latest price for the current session have no return rank.
+
 The scheduler page reads `/scheduler/state` and a bounded `/scheduler/actions`
 journal from that node. Both read an already-published revision without acquiring
 trading, scheduler, or command locks. Readers never invoke trigger evaluation,
@@ -263,6 +269,11 @@ configuration and failed connections have separate empty/error states.
 last_price, last_close`) best-effort, to approximate the label for the newest signal
 date that has no offline forward window yet (`label_source = realtime_intraday`); a node
 error just drops those live rows. Skipped when `predictions_table` is overridden.
+The two Top50 average rank columns follow the selected prediction window (1, 3 or
+5 trading sessions). Model rank uses scores on T+N. Actual return rank sorts the
+signal date's prediction universe by adjusted open-to-open return from T+1 to
+T+(N+1), using the live last price while waiting for the exit open. Both columns
+display the average of the available ranks of the original Top50 as an integer.
 Prediction-table endpoints resolve `predictions_database` and `predictions_table` from
 the live node's `/strategy/info`; an explicit table override must also provide its
 database.

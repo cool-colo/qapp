@@ -9,6 +9,8 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 from unittest.mock import patch
 
+import pandas as pd
+
 from backtests.data_providers import PredictionDataBundle
 from backtests.data_providers import PredictionSignal
 from backtests.result_writers.mysql import MySQLResultWriter
@@ -26,6 +28,7 @@ from backtests.target_model_predictions.run_backtest import exchange_timestamp_n
 from backtests.target_model_predictions.run_backtest import prepare_backtest_event_data
 from backtests.target_model_predictions.run_backtest import qmt_symbol
 from backtests.target_model_predictions.run_backtest import order_records
+from backtests.target_model_predictions.run_backtest import reconstruct_daily_portfolio
 from backtests.target_model_predictions.run_backtest import strategy_order_frame
 from backtests.target_model_predictions.run_backtest import strategy_target_frame
 from backtests.target_model_predictions.run_backtest import target_records
@@ -86,6 +89,25 @@ class BacktestPlanningEventTest(unittest.TestCase):
             ts_init=timestamp_ns,
         )
 
+    def test_daily_return_uses_starting_cash_then_previous_equity(self):
+        args = SimpleNamespace(starting_cash=10000, exchange_timezone=self.timezone_name)
+        fills = pd.DataFrame([{
+            "instrument_id": "000001.SZ.QMT", "side": "BUY", "last_qty": 100,
+            "last_px": 10, "commission": "5 CNY",
+            "ts_init": pd.Timestamp("2026-12-08 09:30", tz=self.timezone_name),
+        }])
+        for close in (9, 11):
+            with self.subTest(close=close):
+                bars = {"000001.SZ": [
+                    self._bar("000001.SZ", date(2026, 12, 8), 10, close),
+                    self._bar("000001.SZ", date(2026, 12, 9), close, 10),
+                ]}
+                portfolio, _ = reconstruct_daily_portfolio(args, self._strategy(), fills, bars)
+                first_equity = Decimal(10000 - 5 + (close - 10) * 100)
+                self.assertEqual(portfolio.at[0, "daily_return"], first_equity / 10000 - 1)
+                self.assertEqual(portfolio.at[0, "daily_return"], portfolio.at[0, "cum_return"])
+                self.assertEqual(portfolio.at[1, "daily_return"], Decimal(9995) / first_equity - 1)
+
     def _strategy(self):
         return BacktestTargetModelPredictionsStrategy(TargetModelPredictionsStrategyConfig(
             instrument_ids=[], bar_types={}, instrument_stock_codes={}, signals_by_date={},
@@ -108,9 +130,13 @@ class BacktestPlanningEventTest(unittest.TestCase):
         )
         strategy = self._strategy()
         strategy._roll_trading_day = MagicMock()
-        strategy.refresh_target_instruments = MagicMock()
-        strategy.apply_full_tick_snapshot = MagicMock()
-        strategy._process_trading_day_once = MagicMock()
+        sequence = []
+        strategy._roll_trading_day.side_effect = lambda day: sequence.append('roll')
+        def check_snapshot(snapshot, trigger):
+            self.assertEqual(strategy._last_close, event.previous_closes)
+            sequence.append('snapshot')
+        strategy.apply_full_tick_snapshot = MagicMock(side_effect=check_snapshot)
+        strategy._process_trading_day_once = MagicMock(side_effect=lambda day, reason: sequence.append('plan'))
 
         strategy.on_data(event)
 
@@ -119,12 +145,7 @@ class BacktestPlanningEventTest(unittest.TestCase):
             "backtest_planning",
         )
         strategy._roll_trading_day.assert_called_once_with(trading_date)
-        strategy.refresh_target_instruments.assert_called_once_with(
-            instrument_ids=[],
-            bar_types={},
-            last_closes=event.previous_closes,
-            subscribe_new_bars=False,
-        )
+        self.assertEqual(sequence, ['roll', 'snapshot', 'plan'])
         strategy._process_trading_day_once.assert_called_once_with(
             trading_date,
             "planning_event",

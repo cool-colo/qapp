@@ -7,7 +7,7 @@ It measures how well a model's per-day ``score`` predicts a realized forward ret
 (the *label*) for the predictions database/table that a live node reports via
 ``/strategy/info``.
 
-The label and every metric are defined to match that reference EXACTLY:
+The original label and metrics match the reference:
 
   * **Label (forward return), holding_days = h (reference default 3):** buy at the
     ``t+1`` adjusted open, sell at the ``t+(h+1)`` adjusted open —
@@ -25,6 +25,9 @@ The label and every metric are defined to match that reference EXACTLY:
   * **Benchmark** = ``000985.CSI`` (中证全指) **open**, same window:
     ``open[t+h+1] / open[t+1] − 1`` (source ``index_daily``, ``argMax(open, _ingest_time)``
     per ``trade_date``).
+  * **Top50 average ranks** track the original top 50 for the selected window.
+    Model rank uses scores on T+h. Return rank uses the adjusted open-to-open
+    label or its live-price approximation. Each rank reports its coverage.
 
 **ICIR / RankICIR / positive-ratios are period-level scalars** (``mean(daily ic) /
 std(daily ic)``, ``share of days > 0``), matching the reference's
@@ -95,6 +98,10 @@ SIGNAL_QUALITY_COLUMNS = [
     "ls10",
     "top20_label_return",
     "top50_label_return",
+    "top50_followup_rank",
+    "top50_followup_rank_count",
+    "top50_return_rank",
+    "top50_return_rank_count",
     "top20_label_excess",
     "top50_label_excess",
     "benchmark_label_return",
@@ -140,8 +147,8 @@ def build_signal_quality_sql(
     rule-2 fallback: ``{"date": "YYYY-MM-DD", "rows": [(code, open, last_price), …]}``.
     Its ``date`` is the node's clock (TODAY / the buy day); its intraday
     ``last_price/open - 1`` label is applied to the signal date whose buy day is today
-    (the latest ``pred_date`` before ``date``), so a stale snapshot can't relabel older
-    dates. The ``t1_intraday`` label puts its buy-day and today legs on the 后复权 basis
+    according to the trading calendar. The ``t1_intraday`` label puts its buy-day and
+    today legs on the 后复权 basis
     via ``dwd_stock_adj_factor`` (``af_buyday`` at the buy day, ``af_today`` at ``date``)
     so a dividend/split in between does not distort it.
     """
@@ -155,17 +162,12 @@ def build_signal_quality_sql(
     h = int(holding_days)
     entry_off = 1          # buy at t+1 open
     exit_off = h + 1       # sell at t+(h+1) open
-    frame_off = h + 1      # forward frame reaches the exit row
     full_window = h + 2    # a row + its (h+1) forward rows are all present
 
     # --- rule-2 realtime CTE (optional) -------------------------------------
     # The node's snapshot is TODAY's intraday tick (``rt_date`` = the node clock /
-    # buy day). It labels the signal date whose buy day is today — i.e. the latest
-    # prediction date strictly before ``rt_date`` (that date's t+1 open == today, so
-    # its intraday label is ``last_price(today)/open(today) - 1``). We resolve that
-    # signal date from the predictions themselves (``max(pred_date) < rt_date``)
-    # rather than assuming ``rt_date - 1`` calendar day, and apply the tick only
-    # there so a stale snapshot can't relabel older dates.
+    # buy day). The trading calendar identifies which signal can use the snapshot
+    # for its buy-day return and which sell windows are still in progress.
     rt_rows = (realtime_ticks or {}).get("rows") or []
     rt_date = (realtime_ticks or {}).get("date")
     if rt_rows and rt_date:
@@ -217,47 +219,16 @@ buyday_af AS (
 realtime AS (
     -- Node whole-market snapshot (today's intraday tick). last_price/open - 1.
     {_realtime_values_sql(rt_rows)}
-),
-rt_signal_date AS (
-    -- The signal date whose buy day is today: latest pred_date < the node's date.
-    SELECT max(pred_date) AS sig_date FROM preds WHERE pred_date < toDate({rt_date_lit})
-),
-cal AS (
-    -- Market trading calendar (stock-agnostic distinct dates). We UNION in the node's
-    -- clock ``rt_date`` (a known live trading session) because the offline factor
-    -- table has NOT published today's row during the session — the exact window this
-    -- feature serves. Without today in the calendar, leadInFrame from the buy day
-    -- cannot reach today and the sell-day-is-today record would never be flagged.
-    SELECT DISTINCT trade_date FROM (
-        SELECT trade_date FROM {quote_identifier("dws_stock_factor_wide")}
-        WHERE trade_date >= toDate({start}) - 15
-          AND trade_date <= toDate({end}) + 20
-          AND open > 0
-          AND adj_factor IS NOT NULL
-        UNION DISTINCT
-        SELECT toDate({rt_date_lit}) AS trade_date
-    )
-),
-cal_sell AS (
-    -- For each prediction date, the intended sell session = t+(h+1) trading day.
-    -- A pred whose sell session has not occurred yet gets the leadInFrame default
-    -- (1970-01-01), which never equals rt_date, so only the true sell-day-is-today
-    -- record is flagged.
-    SELECT
-        trade_date  AS pred_date,
-        leadInFrame(trade_date, {exit_off}) OVER wc AS sell_date
-    FROM cal
-    WINDOW wc AS (ORDER BY trade_date ROWS BETWEEN CURRENT ROW AND {exit_off} FOLLOWING)
 ),{adj_factor_cte}"""
-        # LEFT JOIN into preds keyed on code, only for the resolved signal date.
         realtime_join = f"""
-    LEFT JOIN realtime rt
-        ON p.code = rt.code AND p.pred_date = (SELECT sig_date FROM rt_signal_date)
     LEFT JOIN realtime rtl
         ON p.code = rtl.code
-    LEFT JOIN cal_sell cs
-        ON p.pred_date = cs.pred_date{adj_factor_join}"""
-        realtime_label_expr = "if(rt.rt_open > 0, rt.rt_last / rt.rt_open - 1, NULL)"
+    LEFT JOIN prediction_windows pw
+        ON p.pred_date = pw.cal_date{adj_factor_join}"""
+        realtime_label_expr = (
+            f"if(pw.entry_date = toDate({rt_date_lit}) AND rtl.rt_open > 0 AND rtl.rt_last > 0, "
+            "rtl.rt_last / rtl.rt_open - 1, NULL)"
+        )
         # For t1_intraday rows: entry = offline RAW t+1 open on the buy-day 后复权
         # basis (t1_open * af_buyday), exit = live raw quote on today's basis
         # (rt_exit * af_today), both factors from dwd_stock_adj_factor.
@@ -268,23 +239,18 @@ cal_sell AS (
         # exact open-to-open definition; rtl.rt_last is only a fallback if the open is
         # missing. Every other t1_intraday record's sell session is still in the future
         # (no open exists yet), so it exits at the live last price (rtl.rt_last).
-        rt_exit_expr = (
-            "if(cs.sell_date = toDate({rt_date_lit}) AND rtl.rt_open > 0, rtl.rt_open, rtl.rt_last)"
-        ).format(rt_date_lit=rt_date_lit)
+        sell_today_expr = f"(pw.exit_date = toDate({rt_date_lit}) AND rtl.rt_open > 0)"
+        rt_exit_expr = f"if({sell_today_expr}, rtl.rt_open, rtl.rt_last)"
         t1_label_expr = (
             f"if(l.t1_open > 0 AND rtl.rt_last > 0 AND an.af_today > 0 AND ba.af_buyday > 0, "
             f"({rt_exit_expr} * an.af_today) / (l.t1_open * ba.af_buyday) - 1, NULL)"
         )
         t1_ok_expr = (
             f"(l.t1_avail >= {entry_off + 1} AND l.t1_open > 0 AND rtl.rt_last > 0 "
-            "AND an.af_today > 0 AND ba.af_buyday > 0)"
+            f"AND an.af_today > 0 AND ba.af_buyday > 0 AND l.t1_date = pw.entry_date "
+            f"AND pw.entry_date <= toDate({rt_date_lit}) AND pw.exit_date >= toDate({rt_date_lit}))"
         )
-        # The sell-day-is-today record is a COMPLETE open-to-open window (buy-day open
-        # -> today's open); the only reason it is not 'normal' is that offline has not
-        # published today's row yet, so its sell open is taken from the live snapshot.
-        # It is therefore marked 'normal' (see the joined CTE) rather than as a
-        # trailing-edge approximation.
-        sell_today_expr = f"(cs.sell_date = toDate({rt_date_lit}))"
+        rank_label_available = "normal_ok OR t1_ok OR (rt_label IS NOT NULL)"
     else:
         realtime_cte = ""
         realtime_join = ""
@@ -295,9 +261,54 @@ cal_sell AS (
         # No live open without a snapshot, so no t1 row can be a complete open-to-open
         # window here — nothing gets relabelled to 'normal'.
         sell_today_expr = "0"
+        rank_label_available = "normal_ok"
 
     return f"""
 WITH
+prediction_calendar AS (
+    SELECT DISTINCT cal_date
+    FROM {quote_identifier("dwd_trade_calendar")}
+    WHERE exchange = 'SSE'
+      AND is_open = 1
+      AND cal_date BETWEEN toDate({start}) AND toDate({end}) + 20
+),
+prediction_windows AS (
+    SELECT
+        cal_date,
+        leadInFrame(cal_date, {entry_off}) OVER sessions AS entry_date,
+        leadInFrame(cal_date, {h}) OVER sessions AS followup_date,
+        leadInFrame(cal_date, {exit_off}) OVER sessions AS exit_date
+    FROM prediction_calendar
+    WINDOW sessions AS (
+        ORDER BY cal_date ROWS BETWEEN CURRENT ROW AND {exit_off} FOLLOWING
+    )
+),
+prediction_scores AS (
+    SELECT pred_date, stock_code, score
+    FROM {tbl}
+    WHERE pred_date BETWEEN toDate({start}) AND toDate({end}) + 20
+),
+model_ranks AS (
+    SELECT
+        pred_date,
+        stock_code,
+        score,
+        row_number() OVER (PARTITION BY pred_date ORDER BY score DESC, stock_code ASC) AS model_rank,
+        count() OVER (PARTITION BY pred_date) AS model_count
+    FROM prediction_scores
+),
+rank_followups AS (
+    SELECT
+        original.pred_date AS trade_date,
+        avgOrNull(future.model_rank) AS top50_followup_rank,
+        count() AS top50_followup_rank_count
+    FROM model_ranks original
+    INNER JOIN prediction_windows d ON original.pred_date = d.cal_date
+    INNER JOIN model_ranks future
+        ON future.pred_date = d.followup_date AND future.stock_code = original.stock_code
+    WHERE original.pred_date <= toDate({end}) AND original.model_count >= 50 AND original.model_rank <= 50
+    GROUP BY original.pred_date
+),
 adjpx AS (
     -- Adjusted open per stock (for the exact open-to-open window) plus raw
     -- open/close (for the adj-invariant T+1 intraday fallback). Buffered
@@ -333,7 +344,7 @@ lab AS (
         w AS (
             PARTITION BY code
             ORDER BY trade_date
-            ROWS BETWEEN CURRENT ROW AND {frame_off} FOLLOWING
+            ROWS BETWEEN CURRENT ROW AND {exit_off} FOLLOWING
         ),
         w2 AS (
             PARTITION BY code
@@ -363,7 +374,7 @@ bench AS (
     WINDOW
         wb AS (
             ORDER BY trade_date
-            ROWS BETWEEN CURRENT ROW AND {frame_off} FOLLOWING
+            ROWS BETWEEN CURRENT ROW AND {exit_off} FOLLOWING
         )
 ),
 preds AS (
@@ -371,9 +382,10 @@ preds AS (
     SELECT
         concat(substring(stock_code, 3), '.', substring(stock_code, 1, 2)) AS code,
         pred_date,
-        score
-    FROM {tbl}
-    WHERE pred_date BETWEEN toDate({start}) AND toDate({end})
+        score,
+        model_count >= 50 AND model_rank <= 50 AS is_model_top50
+    FROM model_ranks
+    WHERE pred_date <= toDate({end})
 ),{realtime_cte}
 resolved AS (
     -- Resolve each (code, pred_date) label by precedence: normal (full window)
@@ -383,7 +395,8 @@ resolved AS (
         p.pred_date AS pred_date,
         p.code      AS code,
         p.score     AS score,
-        (l.avail = {full_window} AND l.entry_px > 0)                       AS normal_ok,
+        p.is_model_top50 AS is_model_top50,
+        (l.avail = {full_window} AND l.entry_px > 0)                        AS normal_ok,
         {t1_ok_expr}                                                       AS t1_ok,
         {sell_today_expr}                                                  AS sell_today,
         l.exit_px / l.entry_px - 1                                         AS normal_label,
@@ -403,7 +416,9 @@ joined AS (
         pred_date,
         code,
         score,
+        is_model_top50,
         multiIf(normal_ok, normal_label, t1_ok, t1_label, rt_label) AS label,
+        if({rank_label_available}, ifNotFinite(label, NULL), NULL) AS return_rank_label,
         multiIf(
             normal_ok, 'normal',
             t1_ok AND sell_today, 'normal',
@@ -420,6 +435,8 @@ ranked AS (
         score,
         label,
         label_source,
+        is_model_top50 AND return_rank_label IS NOT NULL AS is_ranked_top50,
+        rank() OVER (PARTITION BY pred_date ORDER BY return_rank_label DESC NULLS LAST) AS return_rank,
         row_number() OVER (PARTITION BY pred_date ORDER BY score DESC, code ASC) AS rnk,
         count() OVER (PARTITION BY pred_date) AS cnt,
         greatest(intDiv(count() OVER (PARTITION BY pred_date), 10), 1) AS layer_n
@@ -434,21 +451,29 @@ flagged AS (
         score,
         label,
         label_source,
+        is_ranked_top50,
+        return_rank,
         rnk,
         cnt,
         rnk <= layer_n              AS is_top_decile,
         rnk > cnt - layer_n         AS is_bot_decile
     FROM ranked
-)
+),
+return_quality AS (
 SELECT
     f.pred_date                                            AS trade_date,
-    -- label_source is constant within a pred_date (precedence is per-date).
-    any(f.label_source)                                    AS label_source,
+    multiIf(
+        countIf(f.label_source = 't1_intraday') > 0, 't1_intraday',
+        countIf(f.label_source = 'realtime_intraday') > 0, 'realtime_intraday',
+        'normal'
+    )                                                       AS label_source,
     if(count() < 3, NULL, rankCorr(score, label))          AS rankic,
     if(count() < 3, NULL, corr(score, label))              AS ic,
     avgIf(label, is_top_decile) - avgIf(label, is_bot_decile) AS ls10,
     if(any(cnt) < 20, NULL, avgIf(label, rnk <= 20))       AS top20_label_return,
     if(any(cnt) < 50, NULL, avgIf(label, rnk <= 50))       AS top50_label_return,
+    avgIfOrNull(return_rank, is_ranked_top50)                AS top50_return_rank,
+    countIf(is_ranked_top50)                                AS top50_return_rank_count,
     -- Benchmark is the open-to-open forward window. It is emitted only when the
     -- benchmark's OWN forward window is complete (b_avail = full_window, b_exit > 0),
     -- NOT merely when the day is labelled 'normal'. The sell-day-is-today record is
@@ -464,6 +489,13 @@ SELECT
 FROM flagged f
 LEFT JOIN bench b ON f.pred_date = b.trade_date
 GROUP BY f.pred_date
+)
+SELECT
+    trade_date,
+    r.* EXCEPT (trade_date),
+    s.* EXCEPT (trade_date)
+FROM return_quality r
+FULL OUTER JOIN rank_followups s USING (trade_date)
 ORDER BY trade_date
 """
 

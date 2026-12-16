@@ -45,6 +45,7 @@ class StrategyBridge:
         self._tick_running = False
         self._timer_pending = False
         self._event_pending = False
+        self.publish_operator_state = True
         self.execution_not_before_ns = 0
         self.last_exposure_assessment = {}
         self._task_audit_sink = None
@@ -357,6 +358,8 @@ class StrategyBridge:
             self.engine.tick(int(self.host.clock.timestamp_ns()), ingress=receive_commands,
                              evaluate_triggers=evaluate_triggers)
             self._acknowledge_idle_depth()
+            if not self.publish_operator_state:
+                return
             try:
                 execution = self.execution_state()
             except Exception as exc:

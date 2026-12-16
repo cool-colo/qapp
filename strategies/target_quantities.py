@@ -17,9 +17,11 @@ from dataclasses import dataclass
 from dataclasses import field
 from dataclasses import replace
 from datetime import date
+from datetime import time as clock_time
 from datetime import timedelta
 from decimal import Decimal
 from decimal import ROUND_FLOOR
+from functools import lru_cache
 from typing import Any
 from typing import Callable
 from typing import Mapping
@@ -91,6 +93,23 @@ _ORDER_BOOK_DEPTH_FULL_LOG_WINDOWS = "09:20-09:35,14:55-15:05"
 _PREOPEN_LATENCY_EVENT_START = pd.Timestamp("09:25").time()
 _PREOPEN_LATENCY_EVENT_END = pd.Timestamp("09:30").time()
 _A_SHARE_SHARES_PER_LOT = 100.0
+
+
+@lru_cache(maxsize=128)
+def _parsed_time_windows(windows: str) -> tuple[tuple[int, clock_time, clock_time], ...]:
+    parsed = []
+    for index, session in enumerate(windows.split(",")):
+        session = session.strip()
+        if not session or "-" not in session:
+            continue
+        open_str, close_str = session.split("-", 1)
+        try:
+            open_t = pd.Timestamp(open_str.strip()).time()
+            close_t = pd.Timestamp(close_str.strip()).time()
+        except Exception:
+            continue
+        parsed.append((index, open_t, close_t))
+    return tuple(parsed)
 
 
 @dataclass(frozen=True)
@@ -5127,16 +5146,7 @@ class TargetQuantityStrategy(TargetStateOwner, Strategy):
     def _time_window_index(
         current: Any, windows: str, *, end_exclusive: bool = False,
     ) -> int | None:
-        for index, session in enumerate(str(windows).split(",")):
-            session = session.strip()
-            if not session or "-" not in session:
-                continue
-            open_str, close_str = session.split("-", 1)
-            try:
-                open_t = pd.Timestamp(open_str.strip()).time()
-                close_t = pd.Timestamp(close_str.strip()).time()
-            except Exception:
-                continue
+        for index, open_t, close_t in _parsed_time_windows(str(windows)):
             before_end = current < close_t if end_exclusive else current <= close_t
             if open_t <= current and before_end:
                 return index
