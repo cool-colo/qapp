@@ -57,7 +57,7 @@ task_orchestration_config: configs/task_orchestration.yaml
 scheduled_replan_times: []  # Daily replan in strategy timezone; continuous sessions only.
 # Scheduled replanning updates today's accepted targets; execution_windows still gate orders.
 leave_non_targets: false         # false => exit holdings absent from latest targets
-stop_time: "14:56"
+stop_time: "15:00"
 
 # --- Target weight planning / risk manager ---
 target_weight_planner: risk_manager            # equal_weight | risk_manager
@@ -81,8 +81,8 @@ exchange_trading_windows: "09:30-11:30,13:00-14:59"
 execution_windows: "10:00-11:30,13:00-14:10"
 exchange_execution_windows: "10:00-11:30,13:00-14:10"
 # Cancellation is independent of submission windows; end times are exclusive.
-cancel_windows: "09:30-11:30,13:00-14:56"
-exchange_cancel_windows: "09:30-11:30,13:00-14:56"
+cancel_windows: "09:30-11:30,13:00-14:57"
+exchange_cancel_windows: "09:30-11:30,13:00-14:57"
 # Retained latency-probe settings; they cannot bypass the execution window.
 preopen_latency_execution_enabled: false
 preopen_latency_max_advance_ms: 3000
