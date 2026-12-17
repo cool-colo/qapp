@@ -41,6 +41,7 @@ from market_data import latest_closes  # noqa: E402
 
 QMT_CLIENT = "QMT"
 QMT_DEFAULT_HTTP_URL = "http://172.18.193.224:8000"
+DEFAULT_LIVE_REFRESH_TIME = "09:15"
 
 
 @dataclass(frozen=True)
@@ -269,10 +270,10 @@ def parse_args(
     )
     parser.add_argument(
         "--refresh-time",
-        default=env("MODEL_LIVE_REFRESH_TIME", "09:10"),
+        default=env("MODEL_LIVE_REFRESH_TIME", DEFAULT_LIVE_REFRESH_TIME),
         help=(
             "Main daily reference-data refresh time as HH:MM in --exchange-timezone "
-            "(default 09:10 Beijing), in addition to the fixed 07:00 refresh. Set empty "
+            f"(default {DEFAULT_LIVE_REFRESH_TIME} Beijing), in addition to the fixed 07:00 refresh. Set empty "
             "to disable the main refresh and fall back to --refresh-interval-secs."
         ),
     )

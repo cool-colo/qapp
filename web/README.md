@@ -279,7 +279,7 @@ the live node's `/strategy/info`; an explicit table override must also provide i
 database.
 
 BigQMT loads predictions at startup, at 07:00, at the configured refresh time
-(default 09:10), and at 09:22 Shanghai time. Set `MODEL_BACKUP_PREDICTIONS_TABLE`
+(default 09:15), and at 09:22 Shanghai time. Set `MODEL_BACKUP_PREDICTIONS_TABLE`
 (`--backup-predictions-table`) to enable a second table on the same ClickHouse
 server. `MODEL_BACKUP_PREDICTIONS_DATABASE` (`--backup-predictions-database`)
 defaults to the primary prediction database. Each load tries the primary first,

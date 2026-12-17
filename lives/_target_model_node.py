@@ -63,7 +63,7 @@ class LiveTargetModelPredictionsStrategy(TargetModelPredictionsStrategy):
         config: TargetModelPredictionsStrategyConfig,
         refresh_context: Any,
         refresh_interval_secs: float = 0.0,
-        refresh_time: str | None = "09:10",
+        refresh_time: str | None = legacy.DEFAULT_LIVE_REFRESH_TIME,
         event_reporter: FixedTimeEventReporter | None = None,
         signal_snapshot: legacy.LiveSignalSnapshot | None = None,
         pre_auction_refresh: bool = False,
