@@ -654,6 +654,7 @@ class LiveControlServer:
     def _strategy_info_payload(self) -> dict:
         """Key strategy config for the 策略 view (risk-model / alpha-model ids, …)."""
         config = self._strategy.config
+        snapshot = self._strategy.signal_snapshot
         return {
             "risk_model_id": config.risk_manager_risk_model_id,
             "alpha_model_id": config.alpha_model_id,
@@ -661,6 +662,7 @@ class LiveControlServer:
             "predictions_database": config.predictions_database,
             "predictions_table": config.predictions_table,
             "max_positions": config.max_positions,
+            **(snapshot.metadata() if snapshot is not None else {}),
         }
 
     def _day_change(self, instrument_id_text: str) -> float | None:
@@ -707,12 +709,22 @@ class LiveControlServer:
         return held
 
     def _strategy_signals_payload(self) -> dict:
-        """The top-50 origin signals (with detail) for the latest signal date in memory."""
-        signals_by_date = self._strategy._signals_by_date
-        signal_date = max(signals_by_date) if signals_by_date else None
+        """The top-50 origin signals from the selected in-memory prediction source."""
+        snapshot = self._strategy.signal_snapshot
+        if snapshot is not None:
+            metadata = snapshot.metadata()
+            day_signals = snapshot.signals
+        else:
+            signals_by_date = self._strategy._signals_by_date
+            signal_date = max(signals_by_date) if signals_by_date else None
+            metadata = {
+                "predictions_database": self._strategy.config.predictions_database,
+                "predictions_table": self._strategy.config.predictions_table,
+                "signal_date": None if signal_date is None else str(signal_date),
+            }
+            day_signals = signals_by_date.get(signal_date, [])
         rows: list[dict] = []
-        if signal_date is not None:
-            day_signals = signals_by_date[signal_date]
+        if day_signals:
             ordered = sorted(
                 day_signals,
                 key=lambda s: (s.get("rank") if s.get("rank") is not None else 1_000_000),
@@ -736,9 +748,7 @@ class LiveControlServer:
                     },
                 )
         return {
-            "predictions_database": self._strategy.config.predictions_database,
-            "predictions_table": self._strategy.config.predictions_table,
-            "signal_date": None if signal_date is None else str(signal_date),
+            **metadata,
             "count": len(rows),
             "signals": rows,
         }

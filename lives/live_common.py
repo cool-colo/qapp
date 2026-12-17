@@ -6,6 +6,7 @@ import logging
 import os
 import sys
 from dataclasses import dataclass
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -43,6 +44,25 @@ QMT_DEFAULT_HTTP_URL = "http://172.18.193.224:8000"
 
 
 @dataclass(frozen=True)
+class LiveSignalSnapshot:
+    source: str
+    database: str | None
+    table: str
+    signal_date: str | None
+    loaded_at: str | None
+    signals: tuple[dict[str, Any], ...]
+
+    def metadata(self) -> dict[str, str | None]:
+        return {
+            "predictions_database": self.database,
+            "predictions_table": self.table,
+            "signal_date": self.signal_date,
+            "signal_source": self.source,
+            "signal_loaded_at": self.loaded_at,
+        }
+
+
+@dataclass(frozen=True)
 class LivePredictionContext:
     bundle: PredictionDataBundle
     stock_codes: list[str]
@@ -52,6 +72,7 @@ class LivePredictionContext:
     signals_by_date: dict[str, list[dict[str, Any]]]
     daily_stock_data: tuple[DailyStockData, ...]
     last_closes: dict[str, float]
+    signal_snapshot: LiveSignalSnapshot | None = None
 
 
 def env(name: str, default: str | None = None) -> str | None:
@@ -526,7 +547,15 @@ class LivePredictionDataLoader:
                 trading_history_days=trading_history_days,
             ),
         )
-        selected_codes = sorted(subscription_stock_codes(bundle, now.date()))
+        return self._build_context(bundle, now.date(), extra_stock_codes)
+
+    def _build_context(
+        self,
+        bundle: PredictionDataBundle,
+        today: date,
+        extra_stock_codes: set[str] | None,
+    ) -> LivePredictionContext:
+        selected_codes = sorted(subscription_stock_codes(bundle, today))
         if self.args.max_universe > 0:
             selected_codes = selected_codes[: self.args.max_universe]
         stock_codes = sorted(set(selected_codes).union(normalized_stock_codes(extra_stock_codes or set())))
@@ -540,10 +569,10 @@ class LivePredictionDataLoader:
         daily_stock_data = self.daily_data_provider.load(
             stock_codes=stock_codes,
             start_date=min(bundle.trading_dates),
-            end_date=now.date(),
+            end_date=today,
         )
-        prior_trading_dates = [value for value in bundle.trading_dates if value < now.date()]
-        close_as_of_date = max(prior_trading_dates) if prior_trading_dates else now.date()
+        prior_trading_dates = [value for value in bundle.trading_dates if value < today]
+        close_as_of_date = max(prior_trading_dates) if prior_trading_dates else today
         last_closes_by_stock = latest_closes(daily_stock_data, close_as_of_date)
         return LivePredictionContext(
             bundle=bundle,

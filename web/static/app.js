@@ -3625,9 +3625,10 @@ function renderRealtimeTradeSummary(summary) {
 const signalRankCache = new Map();
 async function loadCurrentSignalRanks(params) {
   const key = `${params.account}/${params.trader}`;
-  const cached = signalRankCache.get(key);
-  if (cached && Date.now() - cached.loadedAt < 60000) return cached.ranks;
   const signals = await api("/api/strategy/signals", { account: params.account, trader: params.trader });
+  const version = JSON.stringify([signals.predictions_database, signals.predictions_table, signals.signal_date, signals.signal_loaded_at]);
+  const cached = signalRankCache.get(key);
+  if (cached && cached.version === version && Date.now() - cached.loadedAt < 60000) return cached.ranks;
   const ranks = new Map();
   if (signals.signal_date) {
     const complete = await api("/api/snapshot_signals", {
@@ -3636,7 +3637,7 @@ async function loadCurrentSignalRanks(params) {
     });
     (complete.signals || []).forEach((row) => ranks.set(row.stock_code, row.rank));
   }
-  signalRankCache.set(key, { loadedAt: Date.now(), ranks });
+  signalRankCache.set(key, { version, loadedAt: Date.now(), ranks });
   return ranks;
 }
 function attachSignalRanks(rows, ranks) {
@@ -4126,8 +4127,10 @@ const SNAP_SIGNAL_HEADERS = {
 const SI_INFO_LABELS = {
   risk_model_id: "风险模型 ID", alpha_model_id: "Alpha 模型 ID",
   risk_manager_mode: "风控模式", predictions_database: "预测库", predictions_table: "预测表",
+  signal_source: "信号来源", signal_date: "信号日期", signal_loaded_at: "信号加载时间",
   max_positions: "最大持仓数",
 };
+const SI_SOURCE_LABELS = { primary: "主信号", backup: "备用信号", none: "未加载有效信号" };
 
 function showStratInfoSub(sub) {
   $$(".si-sub-panel").forEach((p) => p.classList.remove("active"));
@@ -4256,7 +4259,9 @@ async function loadStratInfo() {
   const params = { account: state.account.account_id, trader: state.account.trader_id };
   try {
     const sig = await api("/api/strategy/signals", params);
+    const source = SI_SOURCE_LABELS[sig.signal_source];
     $("#si-meta").textContent =
+      (source ? `${source} · ` : "") +
       `预测库：${sig.predictions_database || "—"}.${sig.predictions_table || "—"} · 信号日期：${sig.signal_date || "—"} · 共 ${sig.count || 0} 条`;
     renderSignalSummary(sig.signals || []);
     renderTable("#si-signals", sig.signals || [], {
@@ -4276,6 +4281,7 @@ async function loadStratInfo() {
   }
   try {
     const info = await api("/api/strategy/info", params);
+    if (info.signal_source) info.signal_source = SI_SOURCE_LABELS[info.signal_source];
     const rows = Object.entries(info).map(([k, v]) => ({
       项: SI_INFO_LABELS[k] || k, 值: v === null || v === undefined ? "" : v,
     }));

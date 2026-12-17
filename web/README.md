@@ -278,6 +278,19 @@ Prediction-table endpoints resolve `predictions_database` and `predictions_table
 the live node's `/strategy/info`; an explicit table override must also provide its
 database.
 
+BigQMT loads predictions at startup, at 07:00, at the configured refresh time
+(default 09:10), and at 09:22 Shanghai time. Set `MODEL_BACKUP_PREDICTIONS_TABLE`
+(`--backup-predictions-table`) to enable a second table on the same ClickHouse
+server. `MODEL_BACKUP_PREDICTIONS_DATABASE` (`--backup-predictions-database`)
+defaults to the primary prediction database. Each load tries the primary first,
+then the backup if the primary fails or lacks selected signals for the previous
+trading day. A failed refresh keeps the last successful selection.
+
+For BigQMT, `/api/strategy/info` and `/api/strategy/signals` expose the selected
+database and table, `signal_source` (`primary`, `backup`, or `none`), `signal_date`,
+and `signal_loaded_at`. If startup has only historical data, the signal list is
+empty and the configured primary table remains the default for historical reports.
+
 **Selling is opt-in.** `sell_enabled` in the config (**default false**, also settable as
 `WEB_SELL_ENABLED=true`) gates every sell action: `GET /api/config` exposes the flag so
 the UI renders the per-row **卖出** and 交易管理's **全部卖出** buttons grayed-out, and

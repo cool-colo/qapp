@@ -55,6 +55,8 @@ class LiveTargetModelPredictionsStrategy(TargetModelPredictionsStrategy):
     _REFRESH_ALERT = "TARGET-MODEL-DATA-REFRESH"
     _EARLY_REFRESH_ALERT = "TARGET-MODEL-DATA-EARLY-REFRESH"
     _EARLY_REFRESH_TIME = (7, 0)
+    _PRE_AUCTION_REFRESH_ALERT = "TARGET-MODEL-DATA-PRE-AUCTION-REFRESH"
+    _PRE_AUCTION_REFRESH_TIME = (9, 22)
 
     def __init__(
         self,
@@ -63,11 +65,15 @@ class LiveTargetModelPredictionsStrategy(TargetModelPredictionsStrategy):
         refresh_interval_secs: float = 0.0,
         refresh_time: str | None = "09:10",
         event_reporter: FixedTimeEventReporter | None = None,
+        signal_snapshot: legacy.LiveSignalSnapshot | None = None,
+        pre_auction_refresh: bool = False,
     ) -> None:
         super().__init__(config)
         self._refresh_context = refresh_context
         self._refresh_interval_secs = float(refresh_interval_secs)
         self._refresh_time = self._parse_hh_mm(refresh_time)
+        self.signal_snapshot = signal_snapshot
+        self._pre_auction_refresh = pre_auction_refresh
         self._event_reporter = event_reporter
         self.configure_target_alert_reporter(
             event_reporter.report if event_reporter is not None else None,
@@ -97,6 +103,8 @@ class LiveTargetModelPredictionsStrategy(TargetModelPredictionsStrategy):
         super().on_start()
         self._execution_reconciliation.request_after_strategy_start()
         self._schedule_early_refresh()
+        if self._pre_auction_refresh and self._refresh_time != self._PRE_AUCTION_REFRESH_TIME:
+            self._schedule_pre_auction_refresh()
         if self._refresh_time is not None:
             self._schedule_daily_refresh()
         elif self._refresh_interval_secs > 0:
@@ -119,6 +127,21 @@ class LiveTargetModelPredictionsStrategy(TargetModelPredictionsStrategy):
             f"Next early target-model refresh scheduled for {alert_time.isoformat()} "
             f"({self.config.timezone_name})",
             color=LogColor.BLUE,
+        )
+
+    def _schedule_pre_auction_refresh(self) -> None:
+        self.clock.set_time_alert(
+            name=self._PRE_AUCTION_REFRESH_ALERT,
+            alert_time=self._next_refresh_time(self._PRE_AUCTION_REFRESH_TIME),
+            callback=self._on_pre_auction_refresh_timer,
+            override=True,
+        )
+
+    def _on_pre_auction_refresh_timer(self, _event: Any) -> None:
+        self._schedule_pre_auction_refresh()
+        self._refresh_target_model_data(
+            event_name=self._PRE_AUCTION_REFRESH_ALERT,
+            configured_time=self._PRE_AUCTION_REFRESH_TIME,
         )
 
     def _schedule_daily_refresh(self) -> None:
@@ -160,6 +183,9 @@ class LiveTargetModelPredictionsStrategy(TargetModelPredictionsStrategy):
         details: dict[str, Any] = {}
         try:
             context = self._refresh_context(self._active_stock_codes())
+            snapshot = context.signal_snapshot
+            if snapshot is not None and snapshot.source == "none":
+                raise RuntimeError("No valid previous-trading-date signals in configured sources")
             self.refresh_reference_data(
                 instrument_ids=context.instrument_ids,
                 bar_types=context.bar_types,
@@ -181,9 +207,13 @@ class LiveTargetModelPredictionsStrategy(TargetModelPredictionsStrategy):
                 subscribe_new_bars=True,
                 unsubscribe_removed_bars=True,
             )
+            self.signal_snapshot = snapshot
+            if snapshot is not None:
+                details.update(snapshot.metadata(), effective_signals=len(snapshot.signals))
             self.log.info(
                 f"Refreshed target-model data: instruments={len(context.instrument_ids)} "
-                f"signals={context.bundle.selected_rows}",
+                f"signals={context.bundle.selected_rows}"
+                + (f" source={snapshot.source} table={snapshot.table} date={snapshot.signal_date}" if snapshot else ""),
             )
             details.update(
                 instruments=len(context.instrument_ids),
@@ -360,6 +390,8 @@ def build_target_model_node(
         f"universe={len(context.bundle.universe)}",
         flush=True,
     )
+    if context.signal_snapshot is not None:
+        print(f"[build_node] signal selection: {context.signal_snapshot.metadata()}", flush=True)
 
     config_node = TradingNodeConfig(
         trader_id=TraderId(args.trader_id),
@@ -516,6 +548,8 @@ def build_target_model_node(
         refresh_interval_secs=args.refresh_interval_secs,
         refresh_time=args.refresh_time,
         event_reporter=event_reporter,
+        signal_snapshot=context.signal_snapshot,
+        pre_auction_refresh=venue_clients.client_id == "BIGQMT",
     )
     # Always wire the reconcile callback: the strategy triggers a reconcile on start
     # and on each refresh to republish the execution mass status — which carries the

@@ -10,8 +10,11 @@ snapshot recorder, reconciliation and monitoring are shared, unchanged.
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 import sys
+from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -34,9 +37,66 @@ from lives.live_qmt_target_model_predictions import _preparse_env_file
 from lives.live_qmt_target_model_predictions import _resolve_daily_log_file_name
 from lives.live_qmt_target_model_predictions import normalize_refresh_time
 from monitoring.dingtalk_alert import load_env
+from strategies.model_common import previous_trading_date
 
 
 BIGQMT_CLIENT = "BIGQMT"
+_LOGGER = logging.getLogger(__name__)
+
+
+class BigQmtPredictionDataLoader(legacy.LivePredictionDataLoader):
+    def load(
+        self,
+        extra_stock_codes: set[str] | None = None,
+        trading_history_days: int = 0,
+    ) -> legacy.LivePredictionContext:
+        start, end, now = legacy.rolling_request_dates(self.args)
+        primary = legacy.build_prediction_request(self.args, start, end, trading_history_days)
+        if not primary.predictions_database and "." in primary.predictions_table:
+            database, table = primary.predictions_table.split(".", 1)
+            primary = replace(primary, predictions_database=database, predictions_table=table)
+        candidates = [("primary", primary)]
+        if self.args.backup_predictions_table:
+            backup = replace(
+                primary,
+                predictions_database=self.args.backup_predictions_database or primary.predictions_database,
+                predictions_table=self.args.backup_predictions_table,
+            )
+            candidates.append(("backup", backup))
+
+        historical = None
+        failures = []
+        for source, request in candidates:
+            try:
+                bundle = self.prediction_provider.load(request)
+            except Exception as exc:
+                failures.append(f"{source}: {type(exc).__name__}")
+                continue
+            expected = previous_trading_date(bundle.trading_dates, now.date())
+            if expected is not None and bundle.signals_by_date.get(expected):
+                signal_date = expected.isoformat()
+                break
+            failures.append(f"{source}: missing signals for {expected}")
+            if historical is None and bundle.signals_by_date:
+                historical = bundle
+        else:
+            if historical is None:
+                raise RuntimeError("Prediction load failed: " + "; ".join(failures))
+            bundle = historical
+            source, request, signal_date = "none", primary, None
+
+        if failures:
+            _LOGGER.warning("Prediction load: %s; selected=%s", "; ".join(failures), source)
+        context = self._build_context(bundle, now.date(), extra_stock_codes)
+        snapshot = legacy.LiveSignalSnapshot(
+            source=source,
+            database=request.predictions_database or self.connection.database,
+            table=request.predictions_table,
+            signal_date=signal_date,
+            loaded_at=datetime.now(now.tz).isoformat() if signal_date else None,
+            signals=tuple(context.signals_by_date[signal_date]) if signal_date else (),
+        )
+        return replace(context, signal_snapshot=snapshot)
 
 
 def _env(name: str, default: str | None = None) -> str | None:
@@ -103,7 +163,17 @@ def _apply_bigqmt_args(args: Any, *, tick_trace_enabled: bool | None = None) -> 
         args.account_id = _env("BIGQMT_ACCOUNT_ID", "")
 
 
-def _add_bigqmt_trace_args(parser: argparse.ArgumentParser) -> None:
+def _add_bigqmt_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--backup-predictions-database",
+        default=_env("MODEL_BACKUP_PREDICTIONS_DATABASE"),
+        help="Backup prediction database (defaults to the primary prediction database).",
+    )
+    parser.add_argument(
+        "--backup-predictions-table",
+        default=_env("MODEL_BACKUP_PREDICTIONS_TABLE"),
+        help="Backup prediction table on the same ClickHouse server (disabled if unset).",
+    )
     parser.add_argument(
         "--bigqmt-tick-trace",
         dest="bigqmt_tick_trace_enabled",
@@ -132,7 +202,7 @@ def parse_args():
             os.environ["QMT_ACCOUNT_ID"] = bigqmt_account
     try:
         sys.argv = original_argv
-        args = legacy.parse_args(configure_parser=_add_bigqmt_trace_args)
+        args = legacy.parse_args(configure_parser=_add_bigqmt_args)
     finally:
         sys.argv = original_argv
     args.log_file_name = _resolve_daily_log_file_name(args.log_file_name, args.exchange_timezone)
@@ -226,7 +296,7 @@ def main() -> None:
     args = parse_args()
     connection = legacy.build_connection(args)
     broker_source = BigQmtBrokerDataSource(args)
-    loader = legacy.LivePredictionDataLoader(args, connection, broker_source=broker_source)
+    loader = BigQmtPredictionDataLoader(args, connection, broker_source=broker_source)
     node, status_server, control_server = build_node(args, loader)
     if args.build_only:
         if control_server is not None:
