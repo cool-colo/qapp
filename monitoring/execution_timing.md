@@ -2,8 +2,8 @@
 
 ## 订单与任务写库状态
 
-启用新版节点前，在对应环境的 MySQL 库单独执行
-`scripts/create_live_task_action.sql`。节点启动时审查连接池按需建连。
+节点启动时，主快照写入器在配置的 MySQL 库自动创建 `live_task_action`。
+如需提前建表，可执行 `scripts/create_live_task_action.sql`。审查连接池按需建连。
 `live_task_action` 从启用后开始积累。同日重启后按 `instance_id` 和
 `sequence` 区分进程。现有 `live_order_decision` 新增的类型为
 `SUBMISSION_BLOCKED`、`AUCTION_PARTIAL_ALLOCATION`、`BROKER_REJECTION`。

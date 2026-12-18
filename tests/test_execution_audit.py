@@ -1,6 +1,7 @@
 from dataclasses import replace
 from datetime import date, datetime
 from decimal import Decimal
+from pathlib import Path
 from threading import Event
 from unittest.mock import MagicMock
 
@@ -199,6 +200,16 @@ def test_dropped_decision_can_be_recorded_when_it_reoccurs():
     assert writer.write_order_decision.call_count == 4
     assert audit.metrics()["dropped_count"] == 1
     assert audit.metrics()["timing"]["end_to_end"]["count"] == 1
+
+
+def test_snapshot_writer_creates_task_action_table_on_startup():
+    engine = MagicMock()
+    cursor = engine.raw_connection.return_value.cursor.return_value
+    LiveSnapshotWriter(engine=engine)
+
+    statements = [call.args[0].strip() for call in cursor.execute.call_args_list]
+    script = Path(__file__).resolve().parents[1] / "scripts" / "create_live_task_action.sql"
+    assert script.read_text().strip().removesuffix(";") in statements
 
 
 def test_task_action_insert_has_idempotent_key_and_json_evidence():
