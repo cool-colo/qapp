@@ -1687,6 +1687,26 @@ def snapshot_trade_loss(
     return _trade_loss(data, source, account, trader, trade_date.isoformat(), request_id, historical=True)
 
 
+@app.get("/api/offline/auction-trade-loss")
+def auction_trade_loss(
+    source: str,
+    account: str,
+    trader: str,
+    start: date,
+    end: date,
+    data: DataAccess = Depends(get_data),
+) -> dict[str, Any]:
+    try:
+        return trade_loss_report.query_auction_trade_loss(
+            _mysql(data, source), data.clickhouse,
+            account=account, trader=trader, start=start, end=end,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
 def _trade_loss(
     data: DataAccess,
     source: str,

@@ -177,6 +177,8 @@ class WebReturnsReportTests(unittest.TestCase):
                     for day, cash in (
                         ("2026-11-17", 990000), ("2026-11-18", 1000000),
                         ("2026-11-19", 1160000), ("2026-11-20", 1165000),
+                        ("2026-12-17", 1165000), ("2026-12-18", 1275000),
+                        ("2026-12-21", 1280000),
                     )
                 ],
             )
@@ -224,6 +226,25 @@ class WebReturnsReportTests(unittest.TestCase):
                         rows = [dict(row) for row in connection.execute(sql, params)]
                         self.assertEqual(len(rows), 1)
                         self.assertEqual((rows[0]["net_value"], rows[0]["previous_net_value"]), expected[-1])
+
+                        params.update(start_date="2026-12-18", end_date="2026-12-21")
+                        rows = [dict(row) for row in connection.execute(sql, params)]
+                        if account_id == "8886569186":
+                            expected = [(1025000, 1015000), (1030000, 1025000)]
+                        else:
+                            expected = [(1275000, 1165000), (1280000, 1275000)]
+                        self.assertEqual(
+                            [(row["net_value"], row["previous_net_value"]) for row in rows], expected,
+                        )
+                        if source_sql == RETURNS_SQL:
+                            self.assertEqual(
+                                [row["after_total_asset"] for row in rows],
+                                [1025100, 1030100] if account_id == "8886569186" else [1275100, 1280100],
+                            )
+                        summary = build_return_summary(rows)
+                        self.assertIsNotNone(summary)
+                        assert summary is not None
+                        self.assertEqual(summary["return_amount"], 15000 if account_id == "8886569186" else 115000)
 
     def test_weekly_and_period_summary_use_net_value_endpoints(self) -> None:
         self.assertIn(

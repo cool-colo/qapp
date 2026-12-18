@@ -69,7 +69,9 @@ asset_nav_history AS (
         -- Keep cash deposits in sync with scripts/calculate_daily_returns.py.
         market_value + cash + frozen_cash
             - CASE WHEN account_id = '8886569186' AND trade_date >= '2026-11-19'
-                   THEN 150000 ELSE 0 END AS net_value
+                   THEN 150000 ELSE 0 END
+            - CASE WHEN account_id = '8886569186' AND trade_date >= '2026-12-18'
+                   THEN 100000 ELSE 0 END AS net_value
     FROM live_asset_snapshot
     WHERE snapshot_type = 'after_trading'
         AND account_id = @account_id

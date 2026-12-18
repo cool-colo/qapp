@@ -220,6 +220,7 @@ async function initSources() {
     state.account = null;
     state.accounts = [];
     $("#sel-account").replaceChildren();
+    if ($("#tab-auction-trade-loss.active")) loadAuctionTradeLoss();
     saveSelection();
     loadAccounts().catch((e) => toast(e.message));
   });
@@ -258,6 +259,7 @@ function onAccountChanged() {
   }
   if ($("#tab-snapshot.active #snap-trade-loss.active")) loadSnapshotLossDates();
   if (!state.account) {
+    if ($("#tab-auction-trade-loss.active")) loadAuctionTradeLoss();
     openingAuctionPending?.controller.abort();
     openingAuctionPending = null;
     openingAuctionShown = null;
@@ -285,6 +287,7 @@ function refreshActiveTab() {
   if (tab === "report") loadReport();
   else if (tab === "sigqual") loadSignalQuality();
   else if (tab === "opening-auction") loadOpeningAuction();
+  else if (tab === "auction-trade-loss") loadAuctionTradeLoss();
   else if (tab === "series") { if ($("#series-start").value && $("#series-end").value) $("#series-plot").click(); }
   else if (tab === "compare") { if (cmpSeries.length) plotCompare(); }
   else if (tab === "orderexec") { if ($("#oe-code").value.trim()) plotOrderExecution(); }
@@ -353,6 +356,7 @@ function activateNavItem(btn, { load = true, preserveJump = false } = {}) {
     else if (tab === "report") loadReport();
     else if (tab === "sigqual") loadSignalQuality();
     else if (tab === "opening-auction") loadOpeningAuction();
+    else if (tab === "auction-trade-loss") loadAuctionTradeLoss();
     else if (tab === "realtime") loadRealtime();
     else if (tab === "stratinfo") loadStratInfo();
     else if (tab === "control") loadControlPage();
@@ -1448,6 +1452,128 @@ setInterval(() => {
     loadOpeningAuction({ background: true });
   }
 }, 30000);
+
+const AUCTION_LOSS_STATUSES = {
+  ok: "有有效分钟",
+  missing_auction_plan: "缺少竞价规划",
+  missing_preopen_positions: "缺少盘前持仓快照",
+  no_trades: "无计划交易",
+  missing_minutes: "缺少历史分钟行情",
+  missing_open_prices: "缺少开盘价",
+  missing_complete_minutes: "无完整分钟行情",
+};
+let auctionLossRequest;
+
+async function loadAuctionTradeLoss() {
+  auctionLossRequest?.abort();
+  auctionLossRequest = null;
+  const meta = $("#auction-loss-summary");
+  const chartElement = $("#auction-loss-chart");
+  const coverage = $("#auction-loss-coverage");
+  chartElement.hidden = true;
+  coverage.hidden = true;
+  if (!state.account) {
+    meta.textContent = "请选择账户";
+    return;
+  }
+
+  const startInput = $("#auction-loss-start");
+  const endInput = $("#auction-loss-end");
+  if (!startInput.value && !endInput.value) {
+    endInput.value = shanghaiTodayISO();
+    const start = new Date(`${endInput.value}T00:00:00Z`);
+    start.setUTCDate(start.getUTCDate() - 29);
+    startInput.value = start.toISOString().slice(0, 10);
+  }
+  if (!startInput.value || !endInput.value || startInput.value > endInput.value) {
+    meta.textContent = "请选择有效的起止日期";
+    return;
+  }
+
+  const params = { ...accountParams(), start: startInput.value, end: endInput.value };
+  const controller = new AbortController();
+  auctionLossRequest = controller;
+  const isCurrent = () => auctionLossRequest === controller && state.account
+    && state.source === params.source && state.account.account_id === params.account
+    && state.account.trader_id === params.trader;
+  meta.textContent = "加载中…";
+  try {
+    const result = await api("/api/offline/auction-trade-loss", params, { signal: controller.signal });
+    if (!isCurrent()) return;
+    renderAuctionTradeLoss(result);
+  } catch (error) {
+    if (!isCurrent()) return;
+    chartElement.hidden = true;
+    coverage.hidden = true;
+    meta.textContent = `加载失败：${error.message}`;
+  } finally {
+    if (auctionLossRequest === controller) auctionLossRequest = null;
+  }
+}
+
+function renderAuctionTradeLoss({ start, end, days, points }) {
+  const counts = new Map();
+  for (const day of days) counts.set(day.status, (counts.get(day.status) || 0) + 1);
+  const excluded = Object.entries(AUCTION_LOSS_STATUSES)
+    .filter(([status]) => status !== "ok" && counts.has(status))
+    .map(([status, label]) => `${label} ${counts.get(status)} 日`);
+  $("#auction-loss-summary").textContent = days.length
+    ? [`区间共 ${days.length} 个交易日`, `至少一个有效分钟 ${counts.get("ok") || 0} 日`, ...excluded].join(" · ")
+    : "所选区间无交易日";
+  if (!days.length) return;
+
+  renderTable("#auction-loss-days", days.map((day) => ({
+    ...day, status: AUCTION_LOSS_STATUSES[day.status],
+  })), {
+    headers: { trade_date: "交易日", status: "样本状态", planning_time: "规划归档时间",
+      target_version: "目标版本", open_amount: "开盘计划交易总额（元）", valid_minutes: "有效分钟数" },
+    columns: ["trade_date", "status", "planning_time", "target_version", "open_amount", "valid_minutes"],
+    numericCols: new Set(["valid_minutes"]),
+    csvDate: csvDateRange(start, end),
+  });
+  $("#auction-loss-coverage").hidden = false;
+  if (!points.some((point) => point.valid_days > 0)) return;
+
+  const chartElement = $("#auction-loss-chart");
+  chartElement.hidden = false;
+  const names = ["按金额加权", "每日 BP 等权平均"];
+  const chart = getChart(chartElement.id);
+  chart.setOption({
+    animation: false,
+    color: ["#f5a524", "#4c8dff"],
+    legend: { top: 8 },
+    grid: { left: 85, right: 40, top: 62, bottom: 54 },
+    tooltip: {
+      trigger: "axis",
+      formatter: (items) => {
+        if (!items.length) return "";
+        const point = points[items[0].dataIndex];
+        const loss = (value) => value === null ? "—" : `${fmt(value)} bp`;
+        return [point.minute, `有效交易日：${point.valid_days}/${days.length}`,
+          `参与计算的开盘总额：${fmt(point.open_amount)} 元`,
+          `${names[0]}：${loss(point.amount_weighted_bps)}`,
+          `${names[1]}：${loss(point.daily_mean_bps)}`].join("<br>");
+      },
+    },
+    xAxis: { type: "category", name: "上海时间", nameLocation: "middle", nameGap: 28,
+      data: points.map((point) => point.minute), boundaryGap: false },
+    yAxis: { type: "value", name: "计划交易损失（bp）" },
+    series: ["amount_weighted_bps", "daily_mean_bps"].map((field, index) => ({
+      name: names[index], type: "line", showAllSymbol: true, connectNulls: false,
+      data: points.map((point) => point[field]),
+      symbol: "circle",
+      symbolSize: (_, { dataIndex }) => (
+        points[dataIndex - 1]?.valid_days || points[dataIndex + 1]?.valid_days ? 0 : 6
+      ),
+      lineStyle: { width: 2, type: index ? "dashed" : "solid" },
+      markLine: index ? undefined : { silent: true, symbol: "none", label: { show: false }, data: [{ yAxis: 0 }] },
+    })),
+  }, true);
+}
+
+$("#auction-loss-refresh").addEventListener("click", loadAuctionTradeLoss);
+$("#auction-loss-start").addEventListener("change", loadAuctionTradeLoss);
+$("#auction-loss-end").addEventListener("change", loadAuctionTradeLoss);
 
 let signalQualityRequestId = 0;
 async function loadSignalQuality() {

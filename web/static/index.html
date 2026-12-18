@@ -38,6 +38,7 @@
           <button class="nav-item nav-sub" data-tab="report"  data-sub="report">收益报表</button>
           <button class="nav-item nav-sub" data-tab="sigqual" data-sub="sigqual">信号质量</button>
           <button class="nav-item nav-sub" data-tab="opening-auction" data-sub="opening-auction">集合竞价</button>
+          <button class="nav-item nav-sub" data-tab="auction-trade-loss" data-sub="auction-trade-loss">集合竞价计划交易损失</button>
         </div>
         <div class="nav-group" data-group="dqc">
           <button class="nav-item nav-parent" data-tab="dqc">数据质量</button>
@@ -137,6 +138,23 @@
           </div>
         </div>
         <div id="sq-table" class="table-wrap"></div>
+      </section>
+
+      <section id="tab-auction-trade-loss" class="tab-panel">
+        <div class="subbar">
+          <div class="subbar-controls">
+            <label>起 <input type="date" id="auction-loss-start" /></label>
+            <label>止 <input type="date" id="auction-loss-end" /></label>
+            <button id="auction-loss-refresh">刷新</button>
+            <span class="hint">相对开盘价 · 正值表示执行更不利</span>
+          </div>
+        </div>
+        <div id="auction-loss-summary" class="trade-summary-meta" role="status"></div>
+        <div id="auction-loss-chart" class="chart" aria-label="集合竞价计划交易损失曲线" hidden></div>
+        <details id="auction-loss-coverage" class="trade-summary-meta" hidden>
+          <summary>逐日样本覆盖</summary>
+          <div id="auction-loss-days" class="table-wrap"></div>
+        </details>
       </section>
 
       <section id="tab-opening-auction" class="tab-panel">

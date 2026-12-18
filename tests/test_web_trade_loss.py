@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import re
 import sqlite3
 from contextlib import closing
 from datetime import date, datetime
@@ -8,14 +10,14 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import pytest
+from fastapi import HTTPException
 
-import json
-
-from web.app import list_dates, realtime_trade_loss, snapshot_trade_loss
+from web.app import auction_trade_loss, list_dates, realtime_trade_loss, snapshot_trade_loss
 from web.trade_loss_report import (
     build_minute_trade_loss,
     build_preopen_trade_book,
     minute_loss_query,
+    query_auction_trade_loss,
     query_minute_trade_loss,
 )
 
@@ -72,6 +74,156 @@ class FakeClickHouse:
 
 def query_report(mysql, clickhouse):
     return query_minute_trade_loss(mysql, clickhouse, account="A1", trader="T1", trading_date="2026-11-13")
+
+
+@pytest.fixture
+def auction_range_mysql():
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.row_factory = sqlite3.Row
+        connection.create_function("JSON_UNQUOTE", 1, lambda value: value)
+        connection.executescript("""
+            CREATE TABLE live_target_plan (
+                id INTEGER, trade_date TEXT, updated_at TEXT, account_id TEXT, trader_id TEXT,
+                status TEXT, request_id TEXT, target_version TEXT, payload TEXT
+            );
+            CREATE TABLE live_position_snapshot (
+                trade_date TEXT, account_id TEXT, trader_id TEXT, snapshot_type TEXT, status TEXT,
+                stock_code TEXT, volume INTEGER
+            );
+            CREATE TABLE live_asset_snapshot (
+                trade_date TEXT, account_id TEXT, trader_id TEXT, snapshot_type TEXT, status TEXT,
+                market_value INTEGER
+            );
+        """)
+        plans = [
+            (50, "2026-11-13", "09:22:00", "A1", "T1", "committed", "older", "opening_auction", 400),
+            (2, "2026-11-13", "09:23:00", "A1", "T1", "committed", "lower-id", "opening_auction", 200),
+            (3, "2026-11-13", "09:23:00", "A1", "T1", "committed", "chosen", "opening_auction", 100),
+            (4, "2026-11-13", "09:24:00", "A1", "T1", "failed", "failed", "opening_auction", 500),
+            (5, "2026-11-13", "11:00:00", "A1", "T1", "committed", "continuous", "continuous", 600),
+            (6, "2026-11-13", "09:24:00", "A2", "T1", "committed", "other-account", "opening_auction", 700),
+            (7, "2026-11-13", "09:24:00", "A1", "T2", "committed", "other-trader", "opening_auction", 800),
+            (8, "2026-11-16", "09:23:00", "A1", "T1", "committed", "exit", "opening_auction", 0),
+            (9, "2026-11-17", "09:23:00", "A1", "T1", "committed", "reused", "pre_open", 100),
+            (10, "2026-11-18", "09:23:00", "A1", "T1", "committed", "no-snapshot", "opening_auction", 100),
+            (11, "2026-11-19", "09:23:00", "A1", "T1", "committed", "no-trades", "opening_auction", 0),
+            (12, "2026-11-20", "09:23:00", "A1", "T1", "committed", "no-bars", "opening_auction", 100),
+        ]
+        connection.executemany("INSERT INTO live_target_plan VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", [
+            (row_id, day, updated_at, account, trader, status, request_id, request_id,
+             json.dumps({"inputs": {"context": {"stage": stage}},
+                         "quantities": {"000001.SZ.BIGQMT": quantity} if quantity else {}}))
+            for row_id, day, updated_at, account, trader, status, request_id, stage, quantity in plans
+        ])
+        connection.executemany("INSERT INTO live_position_snapshot VALUES (?, ?, ?, ?, ?, ?, ?)", [
+            ("2026-11-13", "A1", "T1", "after_trading", "ok", "000001.SZ", 100),
+            ("2026-11-16", "A1", "T1", "before_auction", "ok", "000001.SZ", 200),
+            ("2026-11-16", "A1", "T1", "before_auction", "ok", "600000.SH", 100),
+            ("2026-11-18", "A1", "T1", "before_auction", "failed", "000001.SZ", 100),
+        ])
+        connection.executemany("INSERT INTO live_asset_snapshot VALUES (?, ?, ?, ?, ?, ?)", [
+            (day, "A1", "T1", "before_auction", "ok", market_value)
+            for day, market_value in (("2026-11-13", 0), ("2026-11-18", 1000), ("2026-11-19", 0), ("2026-11-20", 0))
+        ])
+
+        class AuctionRangeMySql:
+            def query(self, sql, params):
+                for name in params:
+                    sql = sql.replace(f"%({name})s", f":{name}")
+                values = {key: value.isoformat() if isinstance(value, date) else value
+                          for key, value in params.items()}
+                return [dict(row) for row in connection.execute(sql, values)]
+
+        yield AuctionRangeMySql()
+
+
+class AuctionRangeClickHouse:
+    def __init__(self):
+        self.calls = []
+
+    def query(self, sql):
+        self.calls.append(sql)
+        if "FROM dwd_trade_calendar" in sql:
+            assert "exchange = 'SSE' AND is_open = 1" in sql
+            start, end = re.findall(r"toDate\('(\d{4}-\d{2}-\d{2})'\)", sql)
+            return [{"trade_date": day} for day in ("2026-11-13", "2026-11-16", "2026-11-17", "2026-11-18",
+                                                    "2026-11-19", "2026-11-20") if start <= day <= end]
+
+        assert "FROM ricequant_stock_minute\n" in sql
+        bars = [
+            ("2026-11-13", "09:31", "000001.XSHE", 10, 10.1),
+            ("2026-11-13", "09:32", "000001.XSHE", 10.1, 10),
+            ("2026-11-16", "09:31", "000001.XSHE", 10, 10.3),
+            ("2026-11-16", "09:31", "600000.XSHG", 10, 10),
+            ("2026-11-16", "09:32", "000001.XSHE", 10.3, 9),
+        ]
+        return [
+            {"ts": f"{day} {minute}:00", "order_book_id": symbol, "open": opening, "close": close}
+            for day, minute, symbol, opening, close in bars if f"'{day}'" in sql and f"'{symbol}'" in sql
+        ]
+
+
+def test_auction_range_uses_only_committed_auction_plans_and_complete_minute_samples(auction_range_mysql):
+    clickhouse = AuctionRangeClickHouse()
+    result = query_auction_trade_loss(auction_range_mysql, clickhouse, account="A1", trader="T1",
+                                      start=date(2026, 11, 13), end=date(2026, 11, 20))
+
+    days = {day["trade_date"]: day for day in result["days"]}
+    assert days["2026-11-13"]["request_id"] == "chosen"
+    assert [(day["status"], day["valid_minutes"]) for day in days.values()] == [
+        ("ok", 2), ("ok", 1), ("missing_auction_plan", 0), ("missing_preopen_positions", 0),
+        ("no_trades", 0), ("missing_minutes", 0),
+    ]
+    points = {point["minute"]: point for point in result["points"]}
+    assert points["09:31"] == {
+        "minute": "09:31", "valid_days": 2, "open_amount": 4000,
+        "amount_weighted_bps": -125, "daily_mean_bps": -50,
+    }
+    assert points["09:32"] == {
+        "minute": "09:32", "valid_days": 1, "open_amount": 1000,
+        "amount_weighted_bps": 0, "daily_mean_bps": 0,
+    }
+    assert points["09:33"] == {
+        "minute": "09:33", "valid_days": 0, "open_amount": 0,
+        "amount_weighted_bps": None, "daily_mean_bps": None,
+    }
+    assert "12:00" not in points
+    assert len(clickhouse.calls) == 4
+
+
+def test_auction_range_single_day_matches_snapshot_with_same_request(auction_range_mysql):
+    day = date(2026, 11, 13)
+    clickhouse = AuctionRangeClickHouse()
+    result = query_auction_trade_loss(auction_range_mysql, clickhouse, account="A1", trader="T1", start=day, end=day)
+    single = query_minute_trade_loss(auction_range_mysql, clickhouse, account="A1", trader="T1",
+                                     trading_date=day.isoformat(), request_id="chosen", historical=True)
+    points = {point["minute"]: point for point in result["points"] if point["valid_days"]}
+    assert len(points) == len(single["points"])
+    for point in single["points"]:
+        aggregate = points[point["ts"][11:16]]
+        assert aggregate["daily_mean_bps"] == pytest.approx(point["loss_bps"])
+        assert aggregate["amount_weighted_bps"] == pytest.approx(point["loss_bps"])
+
+
+def test_auction_range_endpoint_handles_empty_and_inverted_ranges():
+    class NoTradingDays:
+        def query(self, sql):
+            assert "dwd_trade_calendar" in sql
+            return []
+
+    class DashboardData:
+        clickhouse = NoTradingDays()
+
+        def mysql(self, source):
+            assert source == "simulation"
+            return self
+
+    day = date(2026, 11, 14)
+    result = auction_trade_loss("simulation", "A1", "T1", day, day, DashboardData())
+    assert result == {"start": "2026-11-14", "end": "2026-11-14", "days": [], "points": []}
+    with pytest.raises(HTTPException) as exc_info:
+        auction_trade_loss("simulation", "A1", "T1", date(2026, 11, 15), day, DashboardData())
+    assert exc_info.value.status_code == 422
 
 
 def test_fixed_book_includes_stop_loss_exits_and_ignores_completed_live_quantities():

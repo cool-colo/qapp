@@ -26,8 +26,8 @@ loudly so that a partial/missing snapshot is not silently reported as P&L.
 By default, the portfolio ``summary`` uses the change in after-trading net value
 from the previous trading day: ``net value = market_value + cash + frozen_cash``
 from ``live_asset_snapshot``, less recorded cash deposits effective on or before
-each snapshot date. Account 8886569186 deposited CNY 150,000 on 2026-11-19;
-this amount is excluded from that date onward, including the return-rate base.
+each snapshot date. The deposits for account 8886569186 are CNY 150,000 on
+2026-11-19 and CNY 100,000 on 2026-12-18. Both affect the return-rate base.
 Its return rate is the change divided by the previous adjusted net value.
 If either day's asset snapshot is missing, the summary falls
 back to the sum of the per-stock returns above. Pass
@@ -78,7 +78,10 @@ ACCOUNT_RETURN_METHODS = (ASSET_SNAPSHOT_METHOD, POSITIONS_AND_TRADES_METHOD)
 # Keep deposit adjustments in sync with web/returns_report.py and
 # scripts/weekly_slippage_return_report.sql. Positive amounts are cash inflows.
 ACCOUNT_CASH_DEPOSITS = {
-    "8886569186": ((date(2026, 11, 19), Decimal("150000")),),
+    "8886569186": (
+        (date(2026, 11, 19), Decimal("150000")),
+        (date(2026, 12, 18), Decimal("100000")),
+    ),
 }
 
 

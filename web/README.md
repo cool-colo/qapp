@@ -72,6 +72,13 @@ A local, read-only dashboard for the live trading data this repo persists:
   axis between opening and indicative volume, hover to inspect the inputs,
   and click a point to focus its order. A visible report that includes today
   refreshes every 30 seconds while auto-refresh is enabled.
+- **离线报表 → 集合竞价计划交易损失** — select an account and inclusive date
+  range to compare historical planned execution loss by Shanghai session minute.
+  Each day uses its latest committed plan with planning context `opening_auction`
+  and the `before_auction` position snapshot. The two curves pool loss over gross
+  opening notional and average daily loss bp with equal weight, respectively.
+  Both use the same complete days at each minute. Hover to see the sample count
+  and opening notional, or expand the daily coverage table to see exclusions.
 - **随时间** — time series: pick one or more metrics from a checkbox list (asset
   columns or return-report columns) and a date range; x = date, one line per selected
   column. Rate columns move to a right-hand % axis when mixed with magnitude columns,
@@ -167,9 +174,10 @@ columns) differ. **If you change the report logic, update both files in lockstep
 
 Strategy daily return is `return_amount / previous after-trading net value`, where
 net value is `market_value + cash + frozen_cash`, less recorded cash deposits effective
-on or before each snapshot date. Account `8886569186` has CNY 150,000 deducted from
-2026-11-19 onward, including the return-rate base. Weekly cumulative P&L/return and the
-report footer also use these adjusted after-trading net-value endpoints.
+on or before each snapshot date. Account `8886569186` has cumulative deductions of
+CNY 150,000 from 2026-11-19 and CNY 250,000 from 2026-12-18. These deductions apply to
+the report's after-trading total asset and return-rate base. Weekly cumulative
+P&L/return and the report footer also use the adjusted net-value endpoints.
 `/api/returns` returns the footer as `summary`; the frontend renders it without
 recomputing totals.
 
