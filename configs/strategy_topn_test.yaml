@@ -48,7 +48,7 @@ price_trend_confirmation_strength: 0.5
 price_trend_book_max_age_secs: 2.0
 price_trend_min_timeout_multiplier: 0.3
 price_trend_max_offset_multiplier: 3.0
-cash_buffer_percent: 0.0
+cash_buffer_percent: 0.001
 target_cash_buffer_percent: 0.12
 order_slice_notional: 300000     # CNY notional per order slice; 0 disables splitting
 continuous_buy_min_notional: 10000  # Each continuous BUY must exceed this; 0 disables.
