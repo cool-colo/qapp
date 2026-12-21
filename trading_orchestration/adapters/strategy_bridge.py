@@ -14,6 +14,7 @@ from strategies.convergence import ConvergenceTrigger
 from trading_orchestration.configuration.orchestration_config import OrchestrationConfig
 from trading_orchestration.adapters.exposure_snapshot_provider import ExposureSnapshotProvider
 from trading_orchestration.adapters.operation_state import OperationState
+from trading_orchestration.contexts.active_execution import ActiveExecution
 
 
 class StrategyBridge:
@@ -54,9 +55,11 @@ class StrategyBridge:
             stabilizer_factory=lambda _scope: self.components.build("stabilizer", self.config.cleanup_component),
             audit=self._audit)
         self._assemble()
+        self.active_execution = ActiveExecution(self)
         from trading_orchestration.adapters.scheduler_description import describe_scheduler
         self._configuration_view = describe_scheduler(config, host.config)
-        self._published_state = {**self.engine.snapshot(), "planning_status": self._planning_state()}
+        self._published_state = {**self.engine.snapshot(), "planning_status": self._planning_state(),
+                                 "active_execution": self.active_execution.snapshot({})}
 
     @property
     def driving(self):
@@ -332,12 +335,27 @@ class StrategyBridge:
                 commands = list(self._commands)
                 self._commands.clear()
             def receive_commands():
+                self.active_execution.check_expiry()
                 for command_id, action, arguments in commands:
                     try:
                         run_id = None
+                        result = {"status": "applied", "action": action}
                         if action == "submit":
                             run_id = self.engine.submit(arguments["task_id"], arguments["proposal"])
+                        elif action == "active_execution_start":
+                            result["session_id"] = self.active_execution.start(**arguments)
+                        elif action == "active_execution_stop":
+                            result["session_id"] = self.active_execution.stop(arguments["session_id"])
                         elif action == "enable":
+                            if arguments["enabled"] and arguments["task_id"] in {"normal_execution", "exposure_correction"}:
+                                tasks = self.engine.snapshot()["tasks"]
+                                other = ("exposure_correction" if arguments["task_id"] == "normal_execution"
+                                         else "normal_execution")
+                                if tasks[other]["enabled"]:
+                                    self.config.validate_execution_preemption(self.config.tasks)
+                            if (arguments["task_id"] == "normal_execution" and not arguments["enabled"]
+                                    and self.active_execution.session.enabled):
+                                self.active_execution.stop(self.active_execution.session.session_id, "disabled")
                             self.engine.set_enabled(arguments["task_id"], arguments["enabled"])
                             self._update_scheduled(arguments["task_id"], arguments["enabled"])
                         elif action == "cancel":
@@ -348,23 +366,32 @@ class StrategyBridge:
                             self.engine.paused = False
                         elif action == "reevaluate":
                             self.engine.reevaluate()
-                        result = {"status": "applied", "action": action}
                         if action == "submit":
                             result["run_id"] = run_id
                     except Exception as exc:
                         result = {"status": "rejected", "reason": str(exc), "action": action}
+                    if action in {"active_execution_start", "active_execution_stop"}:
+                        self.active_execution.last_command = {**result, "command_id": command_id}
                     with self._command_lock:
                         self._command_results[command_id] = result
             self.engine.tick(int(self.host.clock.timestamp_ns()), ingress=receive_commands,
                              evaluate_triggers=evaluate_triggers)
             self._acknowledge_idle_depth()
-            if not self.publish_operator_state:
+            session = self.active_execution.session
+            if not self.publish_operator_state and not (session.enabled or session.stopping):
                 return
             try:
                 execution = self.execution_state()
             except Exception as exc:
                 execution = {"quality_error": f"{type(exc).__name__}: {exc}"}
-            published = {**self.engine.snapshot(), "exposure": dict(self.last_exposure_assessment),
+            snapshot = self.engine.snapshot()
+            self.active_execution.update(snapshot, execution)
+            if not self.publish_operator_state:
+                return
+            if snapshot["revision"] != len(self.engine.records):
+                snapshot = self.engine.snapshot()
+            published = {**snapshot, "exposure": dict(self.last_exposure_assessment),
+                         "active_execution": self.active_execution.snapshot(execution),
                          "execution": execution, "planning_status": self._planning_state()}
             with self._command_lock:
                 self._published_state = published
@@ -376,7 +403,25 @@ class StrategyBridge:
             raise ValueError("invalid scheduler command or arguments")
         if action == "enable" and not isinstance(arguments["enabled"], bool):
             raise ValueError("enabled must be boolean")
+        return self._queue_control(action, arguments)
+
+    def submit_active_execution(self, action, session_id=None):
+        if action == "start":
+            paused, generation = self.host.trading_controller.pause_snapshot()
+            if paused:
+                raise ValueError("交易暂停期间不能开启主动执行")
+            arguments = {"pause_generation": generation,
+                         "requested_date": self.host.control_clock_date()}
+        elif action == "stop" and isinstance(session_id, str) and session_id:
+            arguments = {"session_id": session_id}
+        else:
+            raise ValueError("invalid active execution action or session_id")
+        return self._queue_control(f"active_execution_{action}", arguments)
+
+    def _queue_control(self, action, arguments):
         with self._command_lock:
+            if action.startswith("active_execution_") and not self.started:
+                raise ValueError("调度器未启动")
             self._command_sequence += 1
             command_id = f"control-{self._command_sequence}"
             self._command_results[command_id] = {"status": "accepted", "action": action}
@@ -411,7 +456,8 @@ class StrategyBridge:
                 'scheduled_triggers': {name: trigger.state() for name, trigger in self.scheduled_triggers.items()}}
 
     def planning_state(self):
-        return deepcopy(self._published_state["planning_status"])
+        published = self._published_state
+        return deepcopy({**published["planning_status"], "active_execution": published["active_execution"]})
 
     def published_actions(self, *, after_sequence=0, limit=100):
         if (not isinstance(after_sequence, int) or isinstance(after_sequence, bool)
@@ -436,10 +482,14 @@ class StrategyBridge:
                 trigger.stop()
             if "TASK-ORCHESTRATION-EVENT" in self.host.clock.timer_names:
                 self.host.clock.cancel_timer("TASK-ORCHESTRATION-EVENT")
+            if self.active_execution.session.enabled:
+                self.active_execution.stop(self.active_execution.session.session_id, "shutdown")
             self.engine.stop()
             self.engine.tick(int(self.host.clock.timestamp_ns()))
+            self.active_execution.update(self.engine.snapshot(), {})
             with self._command_lock:
-                self._published_state = {**self.engine.snapshot(), "planning_status": self._planning_state()}
+                self._published_state = {**self.engine.snapshot(), "planning_status": self._planning_state(),
+                                         "active_execution": self.active_execution.snapshot({})}
             if self.TIMER in self.host.clock.timer_names:
                 self.host.clock.cancel_timer(self.TIMER)
             self._flush_task_audit()
@@ -567,11 +617,13 @@ class StrategyBridge:
         if plan is not None and self.host._target_version != self.host._plan_version(plan):
             self.install_model(plan)
 
-    def execute(self, *, exposure=False, auction=False, trigger=None):
+    def execute(self, *, exposure=False, auction=False, trigger=None, active=False):
         host = self.host
         if host.clock.timestamp_ns() < self.execution_not_before_ns:
             return False
         windows = self.config.exposure.windows if exposure else None
+        if active:
+            windows = host.config.exchange_cancel_windows
         with self._command_lock:
             last_trigger, last_ts_event, last_replacement = (
                 self.last_trigger, self.last_ts_event, self.last_replacement)
@@ -582,7 +634,7 @@ class StrategyBridge:
         with self.operations(windows=windows):
             completed = host._converge_to_target(
                 current_date=host._clock_date(), trigger=trigger,
-                ts_event=host._last_market_data_ts_event if exposure else last_ts_event,
+                ts_event=host._last_market_data_ts_event if exposure or active else last_ts_event,
                 replacement=None if exposure else last_replacement)
             if completed:
                 with self._command_lock:
@@ -595,13 +647,20 @@ class StrategyBridge:
                         self._depth_ack_pending = False
             return completed
 
-    def target_satisfied(self):
+    def target_satisfied(self, *, formal=False):
         host = self.host
         from nautilus_trader.model.identifiers import InstrumentId
         if host.replanning_orders() or host._pending_replacements:
             return False
+        if formal:
+            desired = host._target_quantities_from_plan(host.trading_state.formal_model)
+            if host.config.exit_non_targets:
+                for instrument_id in host._held_instrument_ids():
+                    desired.setdefault(instrument_id, 0)
+        else:
+            desired = host._desired_quantities()
         return all(host._current_quantity(InstrumentId.from_str(iid)) == quantity
-                   for iid, quantity in host._desired_quantities().items())
+                   for iid, quantity in desired.items())
 
     def execution_state(self):
         from nautilus_trader.model.identifiers import InstrumentId

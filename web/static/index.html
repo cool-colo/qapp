@@ -427,7 +427,7 @@
         <div id="rt-trades" class="rt-sub-panel"></div>
         <div id="rt-pending" class="rt-sub-panel">
           <div id="rt-pending-projection"></div>
-          <div class="pending-section-title">计划交易损失（bp）</div>
+          <div class="pending-section-title">盘中交易损失（bp）</div>
           <div id="rt-loss-view"></div>
           <div id="rt-pending-stocks" hidden>
             <div class="pending-section-title">待交易股票</div>
@@ -455,7 +455,7 @@
         <!-- 控制 sub-panel: suspend / resume / sell-all + audit log -->
         <div id="ctrl-control" class="ctrl-sub-panel active">
           <div id="ctrl-live-caveat" class="ctrl-caveat" hidden>
-            ⚠ 当前数据源为<b>实盘</b>（真实资金账户）。此页的暂停 / 恢复 / 全部卖出操作将
+            ⚠ 当前数据源为<b>实盘</b>（真实资金账户）。此页的主动执行 / 暂停 / 恢复 / 全部卖出操作将
             直接作用于真实账户且不可撤销，请务必确认账户与操作无误后再执行。
           </div>
           <!-- 交易控制 SOP: collapsed by default; each procedure expands only on click. -->
@@ -518,6 +518,18 @@
                 <button id="ctrl-suspend">持续暂停交易</button>
                 <button id="ctrl-resume">恢复交易</button>
               </div>
+            </div>
+            <div class="ctrl-card">
+              <div class="ctrl-card-head">
+                <span class="ctrl-card-title">正常交易执行</span>
+                <b id="ctrl-active-state" class="ctrl-value" aria-live="polite">—</b>
+              </div>
+              <div id="ctrl-active-info"></div>
+              <div class="ctrl-card-actions">
+                <button id="ctrl-active-start" disabled>开启主动执行</button>
+                <button id="ctrl-active-stop" class="danger" hidden disabled>结束主动执行并撤单</button>
+              </div>
+              <div class="hint">当日有效，午休保留，暂停交易或重启后关闭。结束后恢复原调度，定时交易或纠偏可能再次下单。</div>
             </div>
             <div class="ctrl-card">
               <div class="ctrl-card-head">
@@ -681,7 +693,8 @@
   <template id="minute-loss-template">
     <label>规划目标 <select data-loss-id="loss-plan"><option value="">最新规划</option></select></label>
     <span data-loss-id="loss-plan-time" class="trade-summary-meta"></span>
-    <div class="pending-loss-note">交易数量＝所选规划目标－基准持仓。集合竞价规划采用竞价前持仓，其余规划采用归档中的规划时实际持仓。基准持有但不在目标中的股票按清仓计算，同一规划的交易数量在成交后保持固定。<br />损失 bp＝[买入数量×（分钟收盘价－开盘价）＋卖出数量×（开盘价－分钟收盘价）] / 买卖开盘总金额×10000。正值表示损失，负值表示价格改善。</div>
+    <div class="pending-loss-note">计划交易量＝所选规划目标－基准持仓。集合竞价规划采用竞价前持仓，其余规划采用规划时实际持仓。<br />损失 bp＝该部分按分钟收盘价执行的损失 ÷ 该部分买卖开盘总额 × 10000 ÷ 2。正值表示比开盘执行更差。悬浮曲线可查看金额和分母。</div>
+    <div class="pending-loss-note">已成交延后和待交易按该分钟的成交量和剩余量计算。竞价规划另显示按竞价结果固定的四组数量。上述曲线仅覆盖所选规划的生效时段。</div>
     <div data-loss-id="trade-loss-meta" class="trade-summary-meta"></div>
     <div class="subbar trade-loss-controls">
       <div class="subbar-controls">
@@ -694,7 +707,7 @@
         <span class="hint">权重＝单股开盘交易金额 / 全部计划买卖开盘总额，选择展示股票不会改变权重。</span>
       </div>
     </div>
-    <div class="pending-loss-note">价格变动 bp＝（分钟收盘价 / 开盘价－1）×10000；加权贡献＝价格变动 bp×权重，卖出取反。全部股票的加权贡献之和等于总损失 bp。</div>
+    <div class="pending-loss-note">价格变动 bp＝（分钟收盘价 / 开盘价－1）×10000；加权贡献＝价格变动 bp×权重÷2，卖出取反。各股加权贡献之和等于计划交易损失 bp。</div>
     <div data-loss-id="trade-loss-chart" class="chart"></div>
   </template>
   <script src="/app.js"></script>

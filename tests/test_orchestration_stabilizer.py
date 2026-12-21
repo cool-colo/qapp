@@ -52,14 +52,15 @@ class CleanupBoundary:
     def operations(self):
         return nullcontext()
 
-    def add_order(self, key='order-1'):
+    def add_order(self, key='order-1', *, accepted=True):
         order = LimitOrder(trader_id=TraderId('TEST-001'), strategy_id=self.host.id,
                            instrument_id=InstrumentId.from_str('000001.SZ.QMT'),
                            client_order_id=ClientOrderId(key), order_side=OrderSide.BUY,
                            quantity=Quantity.from_int(100), price=Price.from_str('10.00'),
                            init_id=UUID4(), ts_init=0)
         order.apply(Events.order_submitted(order))
-        order.apply(Events.order_accepted(order))
+        if accepted:
+            order.apply(Events.order_accepted(order))
         self.orders.append(order)
         return order
 
@@ -235,6 +236,68 @@ class StabilizerRecoveryTest(unittest.TestCase):
         self.assertEqual(waiting.evidence['cancellations']['order-1']['attempts'], 3)
         self.stabilizer.stabilize(context(57))
         self.assertEqual(len(self.bridge.futures), 3)
+
+    def test_inflight_order_waits_for_venue_id_without_using_retry_budget(self):
+        order = self.bridge.add_order(accepted=False)
+        self.bridge.host.cache.orders_inflight = lambda: [order]
+        self.bridge.host.cache.orders_open = lambda: []
+        cleaner = NautilusStateStabilizer(self.bridge, reconciliation_enabled=False)
+        self.assertEqual(cleaner.stabilize(context(0)).reason, 'awaiting_venue_order_id')
+        self.assertEqual(cleaner.stabilize(context(31)).reason, 'cleanup_reconciliation_disabled')
+        self.bridge.host.cancel_for_replanning.assert_not_called()
+        order.apply(Events.order_accepted(order))
+        self.assertEqual(cleaner.stabilize(context(32)).reason, 'awaiting_terminal_orders')
+        self.bridge.host.cancel_for_replanning.assert_called_once_with(order)
+
+    def test_late_acceptance_gets_first_cancel_while_another_cancel_is_pending(self):
+        first = self.bridge.add_order('first')
+        late = self.bridge.add_order('late', accepted=False)
+        self.bridge.host.cache.orders_inflight = lambda: [late] if late.venue_order_id is None else []
+        self.stabilizer.stabilize(context(0))
+        self.bridge.host.cancel_for_replanning.assert_called_once_with(first)
+        late.apply(Events.order_accepted(late))
+        self.stabilizer.stabilize(context(1))
+        self.assertTrue(first.is_pending_cancel and late.is_pending_cancel)
+        self.assertEqual(self.bridge.host.cancel_for_replanning.call_count, 2)
+        self.assertEqual(self.stabilizer.stabilize(context(2)).reason, 'awaiting_cancellation_batch')
+
+    def test_late_acceptance_cancels_before_pending_reconciliation_completes(self):
+        order = self.bridge.add_order(accepted=False)
+        self.bridge.host.cache.orders_inflight = lambda: [order] if order.venue_order_id is None else []
+        self.assertEqual(self.stabilizer.stabilize(context(0)).reason, 'awaiting_venue_order_id')
+        self.assertEqual(self.stabilizer.stabilize(context(30)).reason, 'reconciling')
+        order.apply(Events.order_accepted(order))
+        self.stabilizer.stabilize(context(31))
+        self.bridge.host.cancel_for_replanning.assert_called_once_with(order)
+        self.assertEqual(self.stabilizer.stabilize(context(32)).reason, 'reconciling')
+        self.bridge.futures[0].set_result(None)
+        self.assertEqual(self.stabilizer.stabilize(context(33)).reason, 'reconciliation_completed')
+        self.assertEqual(self.stabilizer.stabilize(context(34)).reason, 'awaiting_cancellation_batch')
+        self.bridge.host.cancel_for_replanning.assert_called_once_with(order)
+        self.bridge.orders.clear()
+        self.assertEqual(self.stabilizer.stabilize(context(35)).reason, 'reconciling')
+        self.bridge.futures[1].set_result(None)
+        self.stabilizer.stabilize(context(36))
+        self.assertEqual(self.stabilizer.stabilize(context(37)).state, RunState.SUCCEEDED)
+
+    def test_late_acceptance_cancels_during_reconciliation_backoff_only_in_window(self):
+        order = self.bridge.add_order(accepted=False)
+        self.bridge.host.cache.orders_inflight = lambda: [order] if order.venue_order_id is None else []
+        self.stabilizer.stabilize(context(0))
+        self.stabilizer.stabilize(context(30))
+        self.bridge.futures[0].set_exception(TimeoutError('unavailable'))
+        self.assertEqual(self.stabilizer.stabilize(context(31)).reason, 'reconciliation_failed')
+        order.apply(Events.order_accepted(order))
+        self.bridge.cancel_window = False
+        self.assertEqual(self.stabilizer.stabilize(context(32)).reason, 'reconciliation_retry_wait')
+        self.bridge.host.cancel_for_replanning.assert_not_called()
+        self.bridge.cancel_window = True
+        self.stabilizer.stabilize(context(33))
+        self.bridge.host.cancel_for_replanning.assert_called_once_with(order)
+        self.assertEqual(len(self.bridge.futures), 1)
+        self.bridge.orders.clear()
+        self.assertEqual(self.stabilizer.stabilize(context(34)).reason, 'reconciliation_retry_wait')
+        self.assertEqual(self.stabilizer.stabilize(context(36)).reason, 'reconciling')
 
     def test_pending_request_is_not_duplicated_and_timeout_reconciles(self):
         self.bridge.add_order()

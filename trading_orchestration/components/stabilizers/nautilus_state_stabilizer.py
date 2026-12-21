@@ -11,6 +11,7 @@ from task_orchestration.models import Decision, RunState
 class _Cancellation:
     attempts: int = 0
     requested_at: int | None = None
+    awaiting_id_since: int | None = None
     next_retry_at: int = 0
 
 
@@ -155,18 +156,22 @@ class NautilusStateStabilizer:
     def stabilize(self, context):
         host = self.bridge.host
         self.bridge.discard_execution_requests()
-        external = [order for order in host.cache.orders_open() + host.cache.orders_inflight()
+        inflight = host.cache.orders_inflight()
+        external = [order for order in host.cache.orders_open() + inflight
                     if order.strategy_id != host.id]
         if external:
             return Decision(RunState.WAITING, "external_orders_in_account", {"orders": len(external)})
         orders = host.replanning_orders()
+        awaiting_id = {str(order.client_order_id) for order in inflight if order.venue_order_id is None}
         self._observe(orders)
         for order in orders:
             attempt = self.cancellations.setdefault(str(order.client_order_id), _Cancellation())
+            if str(order.client_order_id) in awaiting_id and attempt.awaiting_id_since is None:
+                attempt.awaiting_id_since = context.now_ns
             # Also time out pending requests inherited at bootstrap.
             if order.is_pending_cancel and attempt.requested_at is None:
                 attempt.requested_at = context.now_ns
-        if self.future is not None:
+        if self.future is not None and not orders:
             return self._reconcile(context, orders)
         if orders:
             self.ready_at = None
@@ -174,23 +179,22 @@ class NautilusStateStabilizer:
             pending = [order for order in orders if order.is_pending_cancel]
             # Drain the whole batch before resending or querying. A timeout is an
             # explicit uncertainty boundary, not confirmation of cancellation.
-            if any(context.now_ns - self.cancellations[str(order.client_order_id)].requested_at
-                   < self.cancel_timeout_ns for order in pending):
-                return Decision(RunState.WAITING, "awaiting_cancellation_batch",
-                                self._evidence(orders, context))
-            if self.reconciliation_required:
-                return self._reconcile(context, orders)
-            if pending:
-                return self._request_reconciliation(context, orders)
+            waiting_batch = any(context.now_ns - self.cancellations[str(order.client_order_id)].requested_at
+                                < self.cancel_timeout_ns for order in pending)
+            reconciling = self.future is not None or (self.reconciliation_required and not waiting_batch)
+            candidates = [order for order in orders if str(order.client_order_id) not in awaiting_id]
+            if pending or reconciling:
+                candidates = [order for order in candidates
+                              if self.cancellations[str(order.client_order_id)].requested_at is None]
             window_open = host._within_cancel_window()
             dispatched = []
             retried = []
-            if window_open:
+            if window_open and candidates:
                 with self.bridge.operations():
                     old = host._replanning_blocked
                     host._replanning_blocked = True
                     try:
-                        for order in orders:
+                        for order in candidates:
                             key = str(order.client_order_id)
                             attempt = self.cancellations[key]
                             if (attempt.attempts < self.max_cancel_attempts
@@ -209,6 +213,13 @@ class NautilusStateStabilizer:
                 return Decision(RunState.WAITING,
                                 "retrying_cancellations" if retried else "awaiting_terminal_orders", {
                     **self._evidence(orders, context), "retried_orders": sorted(retried)})
+            if reconciling:
+                return self._reconcile(context, orders)
+            if waiting_batch:
+                return Decision(RunState.WAITING, "awaiting_cancellation_batch",
+                                self._evidence(orders, context))
+            if pending:
+                return self._request_reconciliation(context, orders)
             attempts = [self.cancellations[str(order.client_order_id)] for order in orders]
             exhausted = any(a.attempts >= self.max_cancel_attempts
                             and context.now_ns >= a.next_retry_at for a in attempts)
@@ -216,6 +227,11 @@ class NautilusStateStabilizer:
                           and context.now_ns - a.requested_at >= self.cancel_timeout_ns for a in attempts)
             if exhausted or overdue:
                 return self._request_reconciliation(context, orders)
+            if awaiting_id:
+                if any(attempt.awaiting_id_since is not None and
+                       context.now_ns - attempt.awaiting_id_since >= self.cancel_timeout_ns for attempt in attempts):
+                    return self._request_reconciliation(context, orders)
+                return Decision(RunState.WAITING, "awaiting_venue_order_id", self._evidence(orders, context))
             return Decision(RunState.WAITING,
                             "awaiting_terminal_orders" if window_open else "cancellation_window_closed",
                             self._evidence(orders, context))

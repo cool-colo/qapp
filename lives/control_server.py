@@ -1141,6 +1141,8 @@ class LiveControlServer:
                         "/control/sell_all",
                         "/control/replan",
                         "/control/auto_replan",
+                        "/control/active_execution/start",
+                        "/control/active_execution/stop",
                         "/scheduler/control",
                     ):
                         self._send(404, {"error": "not found", "path": self.path})
@@ -1152,6 +1154,13 @@ class LiveControlServer:
                         bridge = server._strategy.orchestration
                         command_id = bridge.submit_control(body.get("action"), body.get("arguments", {}))
                         self._send(202, {"command_id": command_id, "status": "accepted"})
+                    elif path.startswith("/control/active_execution/"):
+                        action = path.rsplit("/", 1)[1]
+                        session_id = body.get("session_id")
+                        command_id = server._strategy.orchestration.submit_active_execution(action, session_id)
+                        detail = {"command_id": command_id, "session_id": session_id}
+                        server._append_action(f"active_execution_{action}", detail, "accepted")
+                        self._send(202, {"ok": True, "command_id": command_id, "status": "accepted"})
                     elif path == "/control/replan":
                         request_id = server._strategy.request_replanning()
                         server._append_action("replan", {"request_id": request_id}, "accepted")

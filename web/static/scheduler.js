@@ -13,12 +13,20 @@
     unachievable: "无法达成", cancelled: "已取消", expired: "已过期",
   };
   const ACTIONS = {
+    active_execution_start: "开启主动执行", active_execution_stop: "结束主动执行",
+    active_execution_expired: "主动执行到期", active_execution_preempted: "主动执行让出执行权",
+    active_execution_resumed: "主动执行恢复", active_execution_cleanup_started: "主动执行开始清理",
+    active_execution_cleanup_completed: "主动执行清理完成", active_execution_cleanup_blocked: "主动执行清理受阻",
     QUEUED: "任务入队", COALESCED: "合并触发", ADMITTED: "获准执行", PROGRESS: "执行进展",
     OUTCOME_DECIDED: "任务结果已确定", CLEANUP_REQUESTED: "框架请求清理", CLEANUP_REDIRECTED: "调整清理流程", STABLE_STATE_REQUESTED: "业务请求干净状态", RESUMED_CLEAN: "清理后继续业务", WAITING_CLEANUP: "等待清理",
     CLEANUP_COMPLETED: "清理完成", CLEANUP_SKIPPED: "按任务配置跳过清理", TERMINATED: "任务终结", SUSPENDED: "任务挂起",
     COMPONENT_ERROR: "组件异常", TRIGGER_ERROR: "触发评估异常", AUDIT_ERROR: "记录异常",
   };
   const REASONS = {
+    no_formal_target: "等待当日正式目标", outside_active_window: "等待可交易、可撤单时段及有效行情",
+    handoff: "等待任务交接", settling_execution_events: "等待订单回报稳定", scheduler_paused: "调度器已暂停",
+    awaiting_venue_order_id: "等待在途委托确认后撤单",
+    operator: "人工操作", trading_paused: "交易暂停", expired: "当日授权已到期", disabled: "任务已停用",
     trigger: "触发条件满足", new_trigger: "收到新触发，合并到已有任务", priority_and_scope: "按优先级获得执行权",
     priority_and_stable_scope: "按优先级获得执行权，状态已稳定",
     priority_and_cleanup_policy: "按优先级及任务清理配置获得执行权",
@@ -59,6 +67,18 @@
   const escape = (value) => String(value == null ? "" : value).replace(/[&<>"']/g,
     c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const name = (id) => TASKS[id] || id;
+  function activeText(active) {
+    const statuses = { inactive: "未开启", waiting: "已开启，等待执行", running: "主动执行中",
+      preempted: "暂时让出执行权", satisfied: "已开启，目标已达成", stopping: "正在结束，撤单清理中",
+      cleanup_blocked: "清理受阻" };
+    const sources = { scheduled: "定时", active: "主动", both: "定时与主动" };
+    const info = [`定时窗口 ${active.execution_windows}`, `当前授权 ${sources[active.execution_source] || "无"}`,
+      `当前任务 ${name(active.owner_task) || "无"}`, `未完成委托 ${active.pending_orders ?? "—"}`];
+    if (active.started_at) info.push(`开启 ${time(active.started_at)}`);
+    if (active.finished_at) info.push(`结束 ${time(active.finished_at)}`);
+    if (active.reason) info.push(TASKS[active.reason] || reason(active.reason));
+    return { label: statuses[active.status], detail: info.join(" · ") };
+  }
   const reason = (value) => REASONS[value] || value || "暂无原因记录";
   const time = (value) => value ? String(value).replace("T", " ").slice(0, 23) : "—";
   function badge(state, label) {
@@ -165,6 +185,12 @@
       cellFn: (column, value, row) => {
         if (column === "task_id") return `<td class="text sched-task-cell">${taskName(value)}${row.builtin ? '<small>内置任务</small>' : ""}</td>`;
         if (column === "enabled") return `<td><span class="sched-badge ${value ? "success" : "neutral"}">${value ? "启用" : "停用"}</span></td>`;
+        if (column === "trigger" && row.task_id === "normal_execution" && data.active_execution) {
+          const active = data.active_execution;
+          const text = activeText(active);
+          return `<td class="text sched-trigger-cell">${escape(text.label)}<small>${escape(text.detail)}</small>` +
+            `<small>实例 ${escape(active.run_id || "—")} · 目标 ${escape(active.target_version || "—")}</small></td>`;
+        }
         if (column === "trigger") return `<td class="text sched-trigger-cell">${escape(triggerText(row, data.snapshot_time))}</td>`;
         if (column === "last_state") return `<td>${badge(value)}</td>`;
         if (column === "details") return `<td>${configurationDetails(row, data.configuration)}</td>`;
@@ -211,7 +237,7 @@
       },
     });
   }
-  const ui = { render, renderHistory, triggerText, outcome, configurationDetails, name, reason, escape, time };
+  const ui = { render, renderHistory, triggerText, outcome, configurationDetails, name, reason, escape, time, activeText };
   root.SchedulerUI = ui;
   if (typeof module !== "undefined" && module.exports) module.exports = ui;
 })(globalThis);

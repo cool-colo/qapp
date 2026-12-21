@@ -967,7 +967,8 @@ class SnapshotRecorder(Actor):
                 raise RuntimeError("replanning archive transaction failed")
             return
         self._writer.write_planning_attempt(self.config.account_id, self.config.trader_id,
-                                            attempt.trading_date, attempt.payload(plan))
+                                            attempt.trading_date, attempt.payload(plan),
+                                            execution_timezone=self.config.timezone_name)
 
     def load_committed_plan(self, trading_date: date):
         return self._writer.load_committed_target_plan(self.config.account_id, self.config.trader_id,
@@ -1054,7 +1055,8 @@ class SnapshotRecorder(Actor):
                                signal_date=plan_signal_date.isoformat() if plan_signal_date else None,
                                target_extra={record.instrument_id: record.extra for record in records})
                 self._writer.write_planning_attempt(self.config.account_id, self.config.trader_id,
-                                                    trading_date, payload, records)
+                                                    trading_date, payload, records,
+                                                    execution_timezone=self.config.timezone_name)
                 persisted = True
             except Exception as exc:
                 self.log.warning(f"target portfolio write failed: {exc}")

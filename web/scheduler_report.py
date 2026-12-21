@@ -64,6 +64,7 @@ def build_scheduler_report(state: dict, actions: list[dict], *, history_limit: i
         "enabled": True, "lifecycle": state["lifecycle"], "paused": state["paused"],
         "revision": revision, "snapshot_time": local_time(state.get("time_ns")),
         "timezone": configuration["timezone"], "configuration": configuration,
+        "active_execution": state.get("active_execution"),
         "summary": {"configured": len(tasks), "enabled": sum(t["enabled"] for t in tasks),
                     "current": len(current), "queued": len(queue), "executed": len(executed),
                     "succeeded": outcomes["succeeded"],

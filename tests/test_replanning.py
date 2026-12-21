@@ -6,7 +6,7 @@ from tests.orchestration_helpers import committed_archive
 
 import asyncio
 from dataclasses import replace
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from decimal import Decimal
 import json
 import math
@@ -520,6 +520,18 @@ class ReplanningArchiveTests(unittest.TestCase):
         self.assertIn("INSERT INTO `live_target_plan`", queries[0])
         self.assertIn("DELETE FROM `live_target_portfolio`", queries[1])
         connection.commit.assert_called_once()
+
+    def test_planning_archive_writes_shanghai_time_from_utc_clock(self):
+        connection = MagicMock()
+        writer = LiveSnapshotWriter.for_testing(connection)
+        payload = PlanningAttempt("r1", DAY, "manual", None).payload()
+        instant = datetime(2026, 7, 8, 5, 30, 0, 250000, tzinfo=timezone.utc)
+        with patch("backtests.result_writers.live_writer.datetime") as clock:
+            clock.now.side_effect = lambda zone: instant.astimezone(zone)
+            writer.write_planning_attempt("account", "trader", DAY, payload, execution_timezone="UTC")
+        args = connection.cursor.return_value.execute.call_args.args[1]
+        self.assertEqual(args[-1], datetime(2026, 7, 8, 13, 30, 0, 250000))
+        self.assertEqual(json.loads(args[-2])["execution_timezone"], "UTC")
 
     def test_projection_failure_rolls_back_archive(self):
         connection = MagicMock()

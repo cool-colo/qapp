@@ -259,6 +259,7 @@ function onAccountChanged() {
   }
   if ($("#tab-snapshot.active #snap-trade-loss.active")) loadSnapshotLossDates();
   if (!state.account) {
+    loadControl();
     if ($("#tab-auction-trade-loss.active")) loadAuctionTradeLoss();
     openingAuctionPending?.controller.abort();
     openingAuctionPending = null;
@@ -3790,6 +3791,13 @@ async function loadRealtimeTradeSummary() {
   }
 }
 
+const pendingIntegerFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 0, signDisplay: "negative" });
+const pendingAmountColumns = new Set(["open_amount", "current_amount", "loss_amount"]);
+
+function formatPendingInteger(value) {
+  return typeof value === "number" ? pendingIntegerFormat.format(value) : fmt(value);
+}
+
 // 待交易估算 — only unfinished target quantities. The backend joins the live
 // target book with the node's whole-market tick snapshot and applies the side-aware
 // loss convention: BUY=(current-open)*qty, SELL=(open-current)*qty.
@@ -3817,7 +3825,7 @@ function renderPendingTradeProjection(payload) {
   const comparisonBody = comparisonRows.map(([label, ...values], rowIndex) =>
     `<tr><th class="text">${label}</th>${values.map((value, colIndex) => {
       const suffix = colIndex === 2 ? resultNotes[rowIndex] : rowIndex === 0 ? " 只" : "";
-      return `<td class="${rowIndex === 3 ? lossClass(value) : ""}">${fmt(value)}${suffix}</td>`;
+      return `<td class="${rowIndex === 3 ? lossClass(value) : ""}">${formatPendingInteger(value)}${suffix}</td>`;
     }).join("")}</tr>`).join("");
   const snapshotTime = payload.snapshot_time
     ? new Date(payload.snapshot_time).toLocaleTimeString()
@@ -3843,18 +3851,18 @@ function renderPendingTradeProjection(payload) {
     `<div class="pending-loss-grid">
        <div class="pending-loss-card primary">
          <span>总损失金额</span>
-         <b class="${lossClass(total.loss_amount)}">${fmt(total.loss_amount)}</b>
+         <b class="${lossClass(total.loss_amount)}">${formatPendingInteger(total.loss_amount)}</b>
          <small>现价买入减卖出，相对开盘价多占用的资金</small>
        </div>
        <div class="pending-loss-card">
          <span>损失 / 开盘价总额</span>
          <b>${pct(total.loss_rate_open)}</b>
-         <small>分母 ${fmt(total.open_amount)}</small>
+         <small>分母 ${formatPendingInteger(total.open_amount)}</small>
        </div>
        <div class="pending-loss-card">
          <span>损失 / 现价总额</span>
          <b>${pct(total.loss_rate_current)}</b>
-         <small>分母 ${fmt(total.current_amount)}</small>
+         <small>分母 ${formatPendingInteger(total.current_amount)}</small>
        </div>
      </div>` +
     `<div class="pending-loss-note">正损失表示按现价执行比按开盘价执行更差；` +
@@ -3878,8 +3886,13 @@ function renderPendingTradeProjection(payload) {
       loss_amount: "损失金额",
     },
     intCols: new Set(["signal_rank", "current_qty", "target_qty", "trade_qty"]),
+    numericCols: pendingAmountColumns,
     rateCols: new Set(["day_change", "price_change"]),
     signCols: new Set(["day_change", "price_change", "loss_amount"]),
+    displayValue: (col, value) => {
+      if (pendingAmountColumns.has(col)) return formatPendingInteger(value);
+      return col === "day_change" || col === "price_change" ? pct(value) : fmt(value);
+    },
     defaultSort: { col: "side", dir: "asc" },
     linkStock: true,
     stockInfoDate: payload.trade_date,
@@ -3909,8 +3922,82 @@ function updateLossStockPicker(view, payload) {
   view.el("loss-stocks-toggle").textContent = `展示股票 ${stocks.filter((stock) => view.selected.has(stock.stock_code)).length}/${stocks.length}`;
 }
 
+function bindMinuteLossHover(chart, series, points, details, initialSelection) {
+  const renderer = chart.getZr();
+  const tooltip = new echarts.graphic.Text({ silent: true, ignore: true, z: 1000 });
+  let selection = initialSelection || {};
+  renderer.add(tooltip);
+  const hide = () => { tooltip.ignore = true; tooltip.dirty(); };
+  const select = (event) => { selection = event.selected; hide(); };
+  const move = ({ offsetX, offsetY }) => {
+    const pointer = [offsetX, offsetY];
+    if (!chart.containPixel({ gridIndex: 0 }, pointer)) return hide();
+    const nearest = chart.convertFromPixel({ xAxisIndex: 0 }, offsetX);
+    if (!Number.isInteger(nearest)) return hide();
+    let hit;
+    let best = 6;
+    for (const line of series) {
+      if (selection[line.name] === false) continue;
+      const pixels = [nearest - 1, nearest, nearest + 1].map((index) => {
+        const value = line.data[index];
+        return value == null ? null : chart.convertToPixel({ xAxisIndex: 0, yAxisIndex: line.yAxisIndex || 0 }, [index, value]);
+      });
+      pixels.forEach((pixel, index) => {
+        if (!pixel?.every(Number.isFinite)) return;
+        const next = pixels[index + 1];
+        let [x, y] = pixel;
+        let sample = nearest - 1 + index;
+        if (next?.every(Number.isFinite)) {
+          const dx = next[0] - x, dy = next[1] - y;
+          const ratio = Math.max(0, Math.min(1, ((offsetX - x) * dx + (offsetY - y) * dy) / (dx * dx + dy * dy || 1)));
+          x += ratio * dx;
+          y += ratio * dy;
+          if (ratio > 0.5) sample += 1;
+        }
+        const distance = Math.hypot(offsetX - x, offsetY - y);
+        if (distance > best) return;
+        best = distance;
+        hit = { line, sample };
+      });
+    }
+    if (!hit) return hide();
+    const { line, sample } = hit;
+    const { amount, opening, note } = details.get(line.name)(sample);
+    const fmtLoss = formatPendingInteger;
+    const text = [
+      points[sample].ts, line.name, `${fmtLoss(line.data[sample])} bp`,
+      amount != null ? `损失金额 ${fmtLoss(amount)} 元` : null,
+      opening != null ? `开盘总额（分母） ${fmtLoss(opening)} 元` : null,
+      note,
+    ].filter(Boolean).join("\n");
+    tooltip.setStyle({
+      text, fill: "#e3e9f4", backgroundColor: "#202b40", borderRadius: 4,
+      padding: [6, 9], font: "12px sans-serif", lineHeight: 18,
+    });
+    const rect = tooltip.getBoundingRect();
+    tooltip.attr({
+      x: Math.max(0, offsetX + rect.width + 12 <= chart.getWidth() ? offsetX + 12 : offsetX - rect.width - 12),
+      y: Math.max(0, Math.min(offsetY + 12, chart.getHeight() - rect.height)),
+      ignore: false,
+    });
+  };
+  renderer.on("mousemove", move);
+  renderer.on("globalout", hide);
+  chart.on("datazoom", hide);
+  chart.on("legendselectchanged", select);
+  return () => {
+    renderer.off("mousemove", move);
+    renderer.off("globalout", hide);
+    chart.off("datazoom", hide);
+    chart.off("legendselectchanged", select);
+    renderer.remove(tooltip);
+  };
+}
+
 function renderMinuteTradeLoss(view, payload, message = null) {
   const chart = getChart(view.el("trade-loss-chart").id);
+  view.unbindHover?.();
+  view.unbindHover = null;
   const meta = view.el("trade-loss-meta");
   const key = payload && state.account
     ? `${state.source}|${accountKey(state.account)}|${payload.trade_date}|${payload.selected_request_id}`
@@ -3929,15 +4016,42 @@ function renderMinuteTradeLoss(view, payload, message = null) {
   };
   const points = payload ? payload.points || [] : [];
   const stocks = payload ? payload.stock_series || [] : [];
-  const hasValues = points.some((point) => point.loss_bps !== null) || stocks.some((stock) =>
+  const execution = payload?.execution;
+  const auction = payload?.auction;
+  const formatLoss = formatPendingInteger;
+  const axisFormat = { minInterval: 1, axisLabel: { formatter: (value) => `${formatLoss(value)} bp` } };
+  const executionLines = [
+    { label: "已成交延后损失", group: "execution", field: "delayed_loss", color: "#4c8dff", lineType: "dashed" },
+    { label: "待交易损失", group: "execution", field: "pending_loss", color: "#26a69a", lineType: "dotted" },
+  ];
+  if (auction) executionLines.push(
+    { label: "集合竞价已提交", group: "auction", field: "submitted", color: "#c084fc", lineType: "dashed" },
+    { label: "集合竞价未提交", group: "auction", field: "not_submitted", color: "#f472b6", lineType: "dotted" },
+    { label: "集合竞价已成交", group: "auction", field: "filled", color: "#67e8f9", lineType: "solid" },
+    { label: "集合竞价后剩余", group: "auction", field: "remaining", color: "#a3e635", lineType: "dashed" },
+  );
+  const hasExecutionValues = points.some((point) =>
+    executionLines.some(({ group, field }) => point[group]?.[`${field}_bps`] != null));
+  const hasValues = hasExecutionValues || points.some((point) => point.loss_bps !== null) || stocks.some((stock) =>
     view.selected.has(stock.stock_code) && stock.points.some((point) =>
       raw && point.price_change_bps !== null || weighted && point.weighted_loss_bps !== null));
+  let executionNote = "";
+  if (execution) {
+    if (execution.incomplete_fill_count) {
+      executionNote = ` · ${execution.incomplete_fill_count} 笔成交的时间、方向或数量信息不完整，受影响的分钟留空`;
+    } else if (!points.some((point) => point.execution)) {
+      executionNote = " · 所选规划生效时段暂无分钟行情";
+    }
+  }
+  if (auction?.incomplete_orders) executionNote += " · 竞价委托资料不完整，提交相关曲线留空";
+  if (auction?.incomplete_fills) executionNote += " · 竞价成交资料不完整，成交相关曲线留空";
   if (message || !payload || statusMessages[payload.status] || !hasValues) {
     meta.textContent = payload
       ? `交易日 ${payload.trade_date} · 固定清单 ${payload.stock_count} 只`
       : "";
     const missing = payload ? payload.missing_open_stock_codes || [] : [];
     if (missing.length) meta.textContent += ` · 缺少开盘价：${missing.join("、")}`;
+    meta.textContent += executionNote;
     const title = message || (payload && statusMessages[payload.status]) ||
       (!points.length ? view.noMinutesMessage : missing.length ? "缺少计划交易股票开盘价" : "分钟行情未覆盖全部计划交易股票");
     chart.setOption({ title: { text: title, left: "center", top: "center", textStyle: { fontSize: 14, color: "#9ca3af" } } }, true);
@@ -3946,16 +4060,33 @@ function renderMinuteTradeLoss(view, payload, message = null) {
   const latest = points.filter((point) => point.loss_bps !== null).at(-1);
   const gaps = points.filter((point) => point.loss_bps === null).length;
   meta.textContent = `交易日 ${payload.trade_date} · 固定买入 ${payload.buy_count} 只 / 卖出 ${payload.sell_count} 只` +
-    ` · 开盘交易总额 ${fmt(payload.open_amount)}` +
-    (latest ? ` · ${latest.ts.slice(11, 16)} 损失 ${fmt(latest.loss_bps)} bp` : " · 总损失暂无完整行情") +
-    (gaps ? ` · ${gaps} 个分钟缺价，曲线留空` : "");
+    ` · 开盘交易总额 ${formatLoss(payload.open_amount)}` +
+    (latest ? ` · ${latest.ts.slice(11, 16)} 损失 ${formatLoss(latest.loss_bps)} bp` : " · 总损失暂无完整行情") +
+    (gaps ? ` · 计划损失有 ${gaps} 个分钟缺价` : "") + executionNote;
+  const planLineName = "计划交易损失";
   const series = [{
-    name: "总交易损失", type: "line", showSymbol: false, connectNulls: false,
+    name: planLineName, type: "line", showSymbol: false, connectNulls: false,
     data: points.map((point) => point.loss_bps),
     lineStyle: { width: 3, color: "#f5a524" }, itemStyle: { color: "#f5a524" },
     markLine: { silent: true, symbol: "none", label: { show: false }, data: [{ yAxis: 0 }] },
   }];
-  const details = new Map();
+  const details = new Map([[planLineName, (index) => ({
+    amount: points[index].loss_amount, opening: payload.open_amount,
+  })]]);
+  if (execution) {
+    for (const { label, group, field, color, lineType } of executionLines) {
+      const data = points.map((point) => point[group]?.[`${field}_bps`] ?? null);
+      series.push({
+        name: label, type: "line",
+        connectNulls: false, data,
+        lineStyle: { width: 2.5, color, type: lineType }, itemStyle: { color },
+      });
+      details.set(label, (index) => ({
+        amount: points[index][group]?.[`${field}_amount`],
+        opening: points[index][group]?.[`${field}_open_amount`],
+      }));
+    }
+  }
   const names = new Map((payload.trades || []).map((trade) => [trade.stock_code, trade.stock_name || trade.name || ""]));
   stocks.forEach((stock, index) => {
     if (!view.selected.has(stock.stock_code)) return;
@@ -3964,7 +4095,15 @@ function renderMinuteTradeLoss(view, payload, message = null) {
     for (const [enabled, field, suffix, axis] of [[raw, "price_change_bps", "价格变动", 1], [weighted, "weighted_loss_bps", "加权贡献", 0]]) {
       if (!enabled) continue;
       const name = `${label} · ${suffix}`;
-      details.set(name, stock);
+      details.set(name, (index) => {
+        const point = stock.points[index];
+        return {
+          amount: axis === 0 ? point.loss_amount : null,
+          opening: axis === 0 ? payload.open_amount : null,
+          note: `收盘 ${fmt(point.close)} · 开盘 ${fmt(stock.open_price)}` +
+            (axis === 0 ? ` · 权重 ${pct(stock.weight)}` : "（分母）"),
+        };
+      });
       series.push({
         name, type: "line", showSymbol: false, connectNulls: false, yAxisIndex: axis,
         data: stock.points.map((point) => point[field]),
@@ -3972,31 +4111,25 @@ function renderMinuteTradeLoss(view, payload, message = null) {
       });
     }
   });
-  const zoom = sameBook ? chart.getOption().dataZoom || [] : [];
+  for (const line of series) {
+    line.showSymbol = true;
+    line.symbolSize = (value, { dataIndex }) =>
+      value != null && line.data[dataIndex - 1] == null && line.data[dataIndex + 1] == null ? 6 : 0;
+  }
+  const previousOptions = sameBook ? chart.getOption() : {};
+  const zoom = previousOptions.dataZoom || [];
+  const selected = previousOptions.legend?.[0]?.selected;
   chart.setOption({
     animation: false,
-    legend: { type: "scroll", top: 8, data: series.map((line) => line.name) },
-    tooltip: {
-      trigger: "axis",
-      formatter: (items) => {
-        if (!items.length) return "";
-        const point = points[items[0].dataIndex];
-        const heading = point.loss_bps === null
-          ? `${escapeHtml(point.ts)}<br>缺价：${point.priced_count}/${payload.stock_count} 只有效行情`
-          : `${escapeHtml(point.ts)}<br>总交易损失：${fmt(point.loss_bps)} bp · ${fmt(point.loss_amount)} 元`;
-        const lines = items.filter((item) => details.has(item.seriesName)).sort((a, b) => Math.abs(Number(b.value)) - Math.abs(Number(a.value)));
-        return heading + lines.map((item) => {
-          const stock = details.get(item.seriesName), value = stock.points[item.dataIndex];
-          return `<br>${item.marker}${escapeHtml(item.seriesName)}：${fmt(item.value)} bp` +
-            `（收盘 ${fmt(value.close)}，开盘 ${fmt(stock.open_price)}，权重 ${pct(stock.weight)}）`;
-        }).join("");
-      },
+    legend: {
+      type: "scroll", top: 8, data: series.map((line) => line.name),
+      selected,
     },
     grid: { left: 85, right: raw ? 95 : 35, top: 65, bottom: 75 },
     xAxis: { type: "category", data: points.map((point) => point.ts.slice(11, 16)), boundaryGap: false },
     yAxis: [
-      { type: "value", name: "损失 / 贡献 (bp)", axisLabel: { formatter: "{value} bp" } },
-      { type: "value", name: "价格变动 (bp)", position: "right", show: raw, axisLabel: { formatter: "{value} bp" }, splitLine: { show: false } },
+      { type: "value", name: "损失 / 贡献 (bp)", ...axisFormat },
+      { type: "value", name: "价格变动 (bp)", position: "right", show: raw, ...axisFormat, splitLine: { show: false } },
     ],
     dataZoom: [
       { type: "inside", start: zoom[0]?.start ?? 0, end: zoom[0]?.end ?? 100 },
@@ -4004,6 +4137,7 @@ function renderMinuteTradeLoss(view, payload, message = null) {
     ],
     series,
   }, true);
+  view.unbindHover = bindMinuteLossHover(chart, series, points, details, selected);
 }
 
 function createMinuteLossView(prefix, noMinutesMessage, reload) {
@@ -4097,7 +4231,9 @@ async function loadMinuteTradeLoss(view, path, params) {
       planning_inputs: "规划时实际持仓",
     }[payload.position_snapshot_type];
     planTime.textContent = payload.planning_time && positionBasis
-      ? `规划落库时间：${payload.planning_time} · 持仓基准：${positionBasis}` : "";
+      ? `规划落库时间：${payload.planning_time} · 持仓基准：${positionBasis}` +
+        (payload.execution?.end ? ` · 下次规划：${payload.execution.end}` : "")
+      : "";
     renderMinuteTradeLoss(view, payload);
   } catch (e) {
     if (!isCurrent()) return;
@@ -4438,9 +4574,41 @@ $("#si-auto").addEventListener("change", (e) => {
 const CTRL_LOG_COLS = ["ts", "action", "detail", "result"];
 const CTRL_LOG_HEADERS = { ts: "时间", action: "操作", detail: "详情", result: "结果" };
 let ctrlReplanTimer = null;
+let controlRequest = 0;
+let activeAccount = null;
+let activePending = null;
+
+function renderActiveExecution(active, paused) {
+  const start = $("#ctrl-active-start"), stop = $("#ctrl-active-stop");
+  const cleaning = ["stopping", "cleanup_blocked"].includes(active?.status);
+  const showStop = !!active?.enabled || cleaning;
+  const label = $("#ctrl-active-state");
+  const text = active && SchedulerUI.activeText(active);
+  if (activePending && active?.last_command?.command_id === activePending.id) {
+    if (active.last_command.status === "rejected") toast(active.last_command.reason);
+    activePending = null;
+  } else if (activePending && Date.now() - activePending.at > 15000) {
+    toast("尚未确认操作结果，请核对当前执行状态");
+    activePending = null;
+  }
+  label.textContent = activePending ? "等待调度器处理" : text?.label || "状态不可用";
+  label.className = "ctrl-value " + (cleaning ? "neg" : active?.enabled ? "pos" : "");
+  $("#ctrl-active-info").textContent = text?.detail || "";
+  start.hidden = showStop;
+  stop.hidden = !showStop;
+  start.disabled = !active || showStop || paused || !!activePending;
+  stop.disabled = !active?.enabled || cleaning || !!activePending;
+  stop.dataset.sessionId = active?.session_id || "";
+}
 
 async function loadControl() {
   clearTimeout(ctrlReplanTimer);
+  const account = schedulerIdentity(), request = ++controlRequest;
+  if (activeAccount !== account || !hasNodeApi()) {
+    activeAccount = account;
+    activePending = null;
+    renderActiveExecution(null, true);
+  }
   if (!state.account) return;
   // The 实盘 (real-money) caveat banner: shown whenever the selected data source is 实盘,
   // independent of node-api availability.
@@ -4460,10 +4628,13 @@ async function loadControl() {
     nodeApiHint("#ctrl-log");
     return;
   }
+  let pollDelay = 5000;
   try {
     const st = await api("/api/control/state",
       { account: state.account.account_id, trader: state.account.trader_id });
+    if (request !== controlRequest || account !== schedulerIdentity()) return;
     const paused = !!st.trading_paused;
+    renderActiveExecution(st.active_execution, paused);
     const pauseMode = st.trading_pause_mode;
     const b = $("#ctrl-state");
     b.textContent = pauseMode === "today" ? `已暂停今日（${st.trading_pause_date}）` :
@@ -4486,7 +4657,8 @@ async function loadControl() {
     $("#ctrl-auto-replan-off").disabled = !st.auto_replan_enabled;
     $("#ctrl-auto-replan-on").disabled = st.auto_replan_enabled;
     setSellAllEnabled(state.sellEnabled && !st.replanning, st.replanning ? "重新规划进行中" : "");
-    if (st.replanning) ctrlReplanTimer = setTimeout(loadControl, 1000);
+    const busy = activePending || st.replanning || ["stopping", "cleanup_blocked"].includes(st.active_execution?.status);
+    pollDelay = busy ? 1000 : st.active_execution?.enabled ? 3000 : 15000;
     const actions = (st.recent_actions || []).map(row => ({
       ...row, detail: row.detail == null ? "" : JSON.stringify(row.detail),
     }));
@@ -4494,8 +4666,17 @@ async function loadControl() {
       columns: CTRL_LOG_COLS, headers: CTRL_LOG_HEADERS,
     });
   } catch (e) {
+    if (request !== controlRequest || account !== schedulerIdentity()) return;
+    renderActiveExecution(null, true);
     $("#ctrl-log").innerHTML = '<div class="empty">获取失败</div>';
     toast(e.message);
+  } finally {
+    if (request === controlRequest && account === schedulerIdentity()) {
+      ctrlReplanTimer = setTimeout(() => {
+        if (request === controlRequest && account === schedulerIdentity() &&
+            $("#tab-control").classList.contains("active") && $("#ctrl-control").classList.contains("active")) loadControl();
+      }, pollDelay);
+    }
   }
 }
 
@@ -4511,6 +4692,8 @@ function liveWarnHtml() {
 // 刷新 never routes through here. Suspend/resume/sell-all all confirm; sell-all is danger.
 async function controlPost(path, { title, bodyHtml, danger = false, extraParams = {} } = {}) {
   if (!hasNodeApi()) { toast("该账户未配置实盘节点 API"); return; }
+  const account = schedulerIdentity();
+  const activeAction = path.startsWith("/api/control/active_execution/");
   const params = { account: state.account.account_id, trader: state.account.trader_id, ...extraParams };
   if (state.pinRequired) {
     const pin = await pinDialog({ title, bodyHtml, warnHtml: liveWarnHtml(), okText: "确认", danger });
@@ -4520,11 +4703,30 @@ async function controlPost(path, { title, bodyHtml, danger = false, extraParams 
     const ok = await confirmDialog({ title, bodyHtml: bodyHtml + (liveWarnHtml() ? `<div class="modal-warn">${liveWarnHtml()}</div>` : ""), okText: "确认", danger });
     if (!ok) return;
   }
+  if (account !== schedulerIdentity()) return;
+  if (activeAction) {
+    if (activePending || account !== activeAccount) return;
+    activePending = { id: null, at: Date.now() };
+    $("#ctrl-active-start").disabled = $("#ctrl-active-stop").disabled = true;
+  }
   try {
-    await api(path, params, { method: "POST" });
+    const response = await api(path, params, { method: "POST" });
+    if (account !== schedulerIdentity()) return;
+    if (activeAction) activePending = { id: response.command_id, at: Date.now() };
     loadControl();
-  } catch (e) { toast(e.message); }
+  } catch (e) {
+    if (account !== schedulerIdentity()) return;
+    if (activeAction) { activePending = null; loadControl(); }
+    toast(e.message);
+  }
 }
+$("#ctrl-active-start").addEventListener("click", () =>
+  controlPost("/api/control/active_execution/start", { title: "开启主动执行", danger: true,
+    bodyHtml: "确认按当日正式目标提前交易？可交易且可撤单时将开始执行，可能中断纠偏并撤单。授权当日有效。" }));
+$("#ctrl-active-stop").addEventListener("click", (event) =>
+  controlPost("/api/control/active_execution/stop", { title: "结束主动执行并撤单", danger: true,
+    extraParams: { session_id: event.currentTarget.dataset.sessionId },
+    bodyHtml: "确认结束并撤销本次未完成委托？已成交部分保留。清理后定时交易或纠偏可能再次下单，如需停止自动交易，请使用暂停交易。" }));
 $("#ctrl-suspend-today").addEventListener("click", () =>
   controlPost("/api/control/suspend_today", { title: "确认暂停今日交易", bodyHtml: "暂停该账户<b>今日</b>的自动交易。日期切换后自动恢复；已发委托按现有规则处理。" }));
 $("#ctrl-suspend").addEventListener("click", () =>

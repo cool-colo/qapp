@@ -104,23 +104,33 @@ class TradingController:
     def __init__(self, host: TradingControlHost, lock_timeout: float = 5.0) -> None:
         self._host = host
         self._lock_timeout = lock_timeout
-        self._pause = TradingPause()
+        self._pause_state = (TradingPause(), 0)
+        self._pause_lock = threading.Lock()
 
     # ------------------------------------------------------------------
     # Pause / resume
     # ------------------------------------------------------------------
     @property
     def pause(self) -> TradingPause:
-        return self._pause
+        return self._pause_state[0]
 
     def set_pause(self, pause: TradingPause) -> None:
-        self._pause = pause
+        paused = self._is_paused(pause)
+        with self._pause_lock:
+            generation = self._pause_state[1]
+            self._pause_state = (pause, generation + 1 if paused else generation)
         self._host.control_log(
             f"trading pause set: indefinite={pause.indefinite} date={pause.pause_date}"
         )
 
+    def pause_snapshot(self) -> tuple[bool, int]:
+        pause, generation = self._pause_state
+        return self._is_paused(pause), generation
+
     def is_paused(self) -> bool:
-        pause = self._pause
+        return self._is_paused(self.pause)
+
+    def _is_paused(self, pause: TradingPause) -> bool:
         return pause.indefinite or (
             pause.pause_date is not None and pause.pause_date == self._host.control_clock_date()
         )

@@ -41,8 +41,8 @@ A local, read-only dashboard for the live trading data this repo persists:
   from the selected targets are full sells, including stop-loss exits. The trade
   quantities stay fixed for each planning request even after fills. Each minute's
   `close` from `ricequant_stock_minute_realtime`
-  is compared with the opening bar's `open`; loss bp uses the constant gross opening
-  buy-plus-sell notional. The latest whole observation is selected per minute; missing
+  is compared with the opening bar's `open`. Planned loss bp divides by the fixed
+  gross opening buy-plus-sell notional and multiplies by 5,000. The latest whole observation is selected per minute; missing
   prices leave gaps rather than changing the book or denominator. Missing holding
   baselines are shown explicitly. An empty auction position snapshot requires a
   zero-market-value preopen asset snapshot. The curve loads independently of the
@@ -51,6 +51,17 @@ A local, read-only dashboard for the live trading data this repo persists:
   side-aware contribution to total loss bp (left axis). The stock picker changes
   visibility only: weights always use all planned buy and sell opening notionals.
   Weighted contributions sum to the total curve, including stop-loss exits.
+  The realtime and daily snapshot charts also show **已成交延后损失** (reprice the quantity filled
+  through each minute at that minute's close) and **待交易损失** (price the
+  quantity still needed to reach the target at that minute's close). Both compare
+  against the day's open and use their own gross opening notional. Opening-auction
+  plans also show four fixed-quantity curves for submitted, not submitted, filled,
+  and remaining quantities. The tooltip shows the hovered series, its loss and
+  denominator. Only minutes from the selected plan's commit until the next
+  commit contribute to the execution curves. Actual trades for the plan's stocks are
+  merged from realtime and broker records by trade ID, excluding reconciliation
+  events. The daily snapshot uses historical minute bars for the selected date.
+  Both charts display amounts rounded to yuan and losses rounded to whole bp.
 - **按日快照** — asset / positions / target portfolio / orders / trades for a chosen
   date + phase. Hovering or clicking a stock code opens a menu for **个股 K 线**,
   **实时分钟 K 线**, and **信号 R 线**. The same menu supports keyboard access.
@@ -308,7 +319,15 @@ for a trading pause. Target updates have their own controls. The live node adds
 the nullable `live_control_state.trading_pause_date` column through its startup
 schema initialization, so its MySQL user needs `ALTER` on existing installations.
 
-**Selling is opt-in.** `sell_enabled` in the config (**default false**, also settable as
+**交易管理 → 控制 → 开启主动执行** enables the selected account's normal trading task
+outside scheduled hours, using today's accepted model target. This can submit both buys
+and sells. Authorization survives lunch and replanning, not a trading pause, market close
+or node restart. **结束主动执行并撤单** revokes it and drains the normal task's orders.
+Wait for the cleanup status, not just the HTTP acknowledgement. Reconciliation follows
+the existing task-transition switches. Scheduled execution and exposure correction may
+resume after cleanup; use a trading pause to stop automatic trading.
+
+**Manual selling is opt-in.** `sell_enabled` in the config (**default false**, also settable as
 `WEB_SELL_ENABLED=true`) gates every sell action: `GET /api/config` exposes the flag so
 the UI renders the per-row **卖出** and 交易管理's **全部卖出** buttons grayed-out, and
 `POST /api/control/sell` / `POST /api/control/sell_all` answer **403** while it is off —

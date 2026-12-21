@@ -1669,7 +1669,7 @@ def realtime_trade_loss(
     data: DataAccess = Depends(get_data),
     request_id: str | None = None,
 ) -> dict[str, Any]:
-    """Value the selected plan's trades at each realtime minute close."""
+    """Value the selected plan and its filled and pending legs at each minute close."""
     day = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
     return _trade_loss(data, source, account, trader, day, request_id, historical=False)
 
@@ -1683,7 +1683,7 @@ def snapshot_trade_loss(
     data: DataAccess = Depends(get_data),
     request_id: str | None = None,
 ) -> dict[str, Any]:
-    """Compare a selected day's committed plan against historical minute closes."""
+    """Value a historical plan and its filled and pending legs at each minute close."""
     return _trade_loss(data, source, account, trader, trade_date.isoformat(), request_id, historical=True)
 
 
@@ -1726,6 +1726,7 @@ def _trade_loss(
             trader=trader,
             trading_date=day,
             historical=historical,
+            include_execution=True,
         )
         payload["trades"] = data.attach_names(payload["trades"])
         return payload
@@ -1850,6 +1851,22 @@ def control_replan(
     return _control_post(data, account, trader, "/control/replan")
 
 
+@app.post("/api/control/active_execution/start", status_code=202)
+def control_active_execution_start(
+    account: str, trader: str, pin: str | None = None, data: DataAccess = Depends(get_data),
+) -> dict[str, Any]:
+    _require_pin(pin)
+    return _control_post(data, account, trader, "/control/active_execution/start")
+
+
+@app.post("/api/control/active_execution/stop", status_code=202)
+def control_active_execution_stop(
+    account: str, trader: str, session_id: str, pin: str | None = None, data: DataAccess = Depends(get_data),
+) -> dict[str, Any]:
+    _require_pin(pin)
+    return _control_post(data, account, trader, "/control/active_execution/stop", {"session_id": session_id})
+
+
 @app.post("/api/control/auto_replan")
 def control_auto_replan(
     account: str, trader: str, enabled: bool, pin: str | None = None,
@@ -1938,7 +1955,7 @@ def index() -> HTMLResponse:
     # Inject a cache-busting ?v=<mtime> onto the local JS/CSS so a browser never
     # serves a stale bundle after a deploy (index.html itself is returned no-store).
     html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
-    for asset in ("app.js", "stock_hover.js", "style.css"):
+    for asset in ("app.js", "scheduler.js", "stock_hover.js", "style.css"):
         try:
             ver = int((STATIC_DIR / asset).stat().st_mtime)
         except OSError:

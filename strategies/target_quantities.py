@@ -5136,6 +5136,10 @@ class TargetQuantityStrategy(TargetStateOwner, Strategy):
         return start <= now < end
 
     @staticmethod
+    def _trading_window_ranges(windows: str) -> tuple[tuple[clock_time, clock_time], ...]:
+        return tuple((start, end) for _, start, end in _parsed_time_windows(str(windows)))
+
+    @staticmethod
     def _time_window_index(
         current: Any, windows: str, *, end_exclusive: bool = False,
     ) -> int | None:
@@ -5241,13 +5245,16 @@ class TargetQuantityStrategy(TargetStateOwner, Strategy):
                 and cancel_window_index(event.time(), A_SHARE_CANCEL_WINDOWS) == local_session
                 and cancel_window_index(event.time(), self.config.exchange_cancel_windows) is not None)
 
-    def _stop_time_reached(self) -> bool:
+    def _configured_stop_time(self) -> clock_time | None:
         stop_time = self.config.stop_time
-        if not stop_time:
-            return False
+        return pd.Timestamp(str(stop_time).strip()).time() if stop_time else None
+
+    def _stop_time_reached(self) -> bool:
         try:
+            stop = self._configured_stop_time()
+            if stop is None:
+                return False
             now = pd.Timestamp(self.clock.utc_now()).tz_convert(self.config.timezone_name).time()
-            stop = pd.Timestamp(str(stop_time).strip()).time()
         except Exception:
             return False
         return now >= stop

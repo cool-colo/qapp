@@ -24,6 +24,12 @@ class OrchestrationConfig:
     sell_exposure_tolerance: Decimal = Decimal("0.10")
     task_transition_reconciliation_enabled: bool = False
 
+    @staticmethod
+    def validate_execution_preemption(tasks: Mapping[str, TaskSpec]) -> None:
+        normal, correction = tasks["normal_execution"], tasks["exposure_correction"]
+        if normal.priority <= correction.priority or not normal.can_preempt or not correction.preemptible:
+            raise ValueError("normal_execution must have higher priority and be able to preempt exposure_correction")
+
     @classmethod
     def load(cls, path: str) -> OrchestrationConfig:
         import yaml
@@ -115,6 +121,8 @@ class OrchestrationConfig:
             result[name] = TaskSpec(name, chosen_priority, enabled=enabled, **values,
                                    interval_ns=int(exposure.interval_secs * 1e9)
                                    if name == "exposure_correction" else int(interval * 1e9))
+        if result["normal_execution"].enabled and result["exposure_correction"].enabled:
+            cls.validate_execution_preemption(result)
         components = {"assessor": "position_ratio", "planner": "remaining_target",
                       "executor": "nautilus_exposure",
                       "risk_planner": "risk_manager", "validator": "formal_remainder",

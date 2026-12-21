@@ -9,6 +9,11 @@ from strategies.order_splitter.notional_order_splitter import LimitOrderQuantity
 class OrchestratedStrategyMixin:
     """Dispatch existing strategy entrypoints through the composed task runtime."""
 
+    def on_order_accepted(self, event):
+        super().on_order_accepted(event)
+        if self.orchestration.active_execution.session.stopping:
+            self.orchestration.wake_event()
+
     def control_replanning_blocked(self):
         bridge = self.orchestration
         return (super().control_replanning_blocked() or
@@ -58,6 +63,8 @@ class OrchestratedStrategyMixin:
     def _within_execution_window(self, ts_event=None):
         bridge = self.orchestration
         if bridge.profile_windows is not None:
+            if bridge.engine.owner_task() == "normal_execution":
+                return bridge.active_execution.window_open(ts_event)
             return bridge.in_windows(bridge.profile_windows, ts_event)
         return super()._within_execution_window(ts_event)
 

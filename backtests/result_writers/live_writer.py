@@ -731,12 +731,15 @@ class LiveSnapshotWriter:
             self.write_planning_attempt(scope[0], scope[1], key[2], payload)
 
     def write_planning_attempt(self, account_id: str, trader_id: str, trade_date: date,
-                               payload: dict[str, Any], records: Sequence[LiveTargetRecord] = ()) -> None:
+                               payload: dict[str, Any], records: Sequence[LiveTargetRecord] = (),
+                               *, execution_timezone: str = "Asia/Shanghai") -> None:
         """Commit the archive and its current projection on the same connection."""
+        updated_at = datetime.now(ZoneInfo("Asia/Shanghai")).replace(tzinfo=None)
         row = {"account_id": account_id, "trader_id": trader_id, "trade_date": trade_date,
                "request_id": payload["request_id"], "source": payload["source"],
                "status": payload["status"], "target_version": payload.get("version"),
-               "payload": _json_dumps(payload), "updated_at": datetime.now()}
+               "payload": _json_dumps({**payload, "execution_timezone": execution_timezone}),
+               "updated_at": updated_at}
         sql, params = self._upsert_command("live_target_plan", row,
                                            key_columns=("account_id", "trader_id", "request_id"))
         connection = self._engine.raw_connection()

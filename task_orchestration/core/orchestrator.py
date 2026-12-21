@@ -92,6 +92,13 @@ class TaskOrchestrator:
         return TaskContext(self._now, self._sequence, run.run_id, run.owner_epoch, run.proposal,
                            is_bootstrap=run.task_id == self._bootstrap_id)
 
+    def record_event(self, task_id: str, run_id: str | None, action: str, reason: str, evidence: dict) -> None:
+        with self._lock:
+            run = self._runs[run_id] if run_id else TaskRun("", task_id, Proposal("event"), 0)
+            if task_id not in self._bindings or run.task_id != task_id:
+                raise ValueError("invalid task event")
+            self._record(run, action, reason, evidence)
+
     def _record(self, run: TaskRun, action: str, reason: str, evidence=None) -> None:
         self._sequence += 1
         record = ActionRecord(self._sequence, self._now, action, run.task_id, run.run_id,

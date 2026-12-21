@@ -214,6 +214,38 @@ class TradingPauseTests(unittest.TestCase):
                 self.assertEqual(self.controller.pause, original)
                 self.writer._execute.assert_called_once()
 
+    def test_active_execution_token_pin_and_session_routing(self) -> None:
+        from fastapi import HTTPException
+        from web.app import control_active_execution_start, control_active_execution_stop
+
+        submit = Mock(return_value="control-17")
+        self.server._strategy.orchestration.submit_active_execution = submit
+        for action, session in (("start", None), ("stop", "current-session")):
+            path = f"/control/active_execution/{action}"
+            body = json.dumps({"session_id": session} if session else {}).encode()
+            for token, expected in (("wrong", 401), ("test-token", 202)):
+                request = Mock()
+                request.makefile.return_value = BytesIO(
+                    f"POST {path} HTTP/1.0\r\nX-Control-Token: {token}\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+                self.server._make_handler()(request, ("127.0.0.1", 0), None)
+                raw = b"".join(call.args[0] for call in request.sendall.call_args_list)
+                self.assertEqual(int(raw.split()[1]), expected)
+            submit.assert_called_once_with(action, session)
+            submit.reset_mock()
+        with patch("web.app._config", return_value=SimpleNamespace(control_pin="1234")), \
+                patch("web.app._control_post") as proxy:
+            data = SimpleNamespace()
+            with self.assertRaises(HTTPException):
+                control_active_execution_start("account", "trader", "wrong", data)
+            with self.assertRaises(HTTPException):
+                control_active_execution_stop("account", "trader", "current-session", "wrong", data)
+            proxy.assert_not_called()
+            control_active_execution_start("account", "trader", "1234", data)
+            proxy.assert_called_once_with(data, "account", "trader", "/control/active_execution/start")
+            control_active_execution_stop("account", "trader", "current-session", "1234", data)
+            proxy.assert_called_with(data, "account", "trader", "/control/active_execution/stop",
+                                     {"session_id": "current-session"})
+
     def test_node_route_requires_token_and_web_route_requires_pin(self) -> None:
         def post(token: str) -> tuple[int, dict]:
             request = Mock()
