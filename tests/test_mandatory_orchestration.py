@@ -13,6 +13,7 @@ from msgspec.structs import replace
 from lives.snapshot_recorder import SnapshotRecorder, SnapshotRecorderConfig
 from strategies.strategy_params import StrategyParams
 from strategies.trading_control import SELL_ALL_REASON
+from strategies.trading_control import TradingPause
 from tests.orchestration_helpers import cycle, start_runtime
 from tests.test_opening_auction import replay_fixture, timestamp
 
@@ -62,7 +63,7 @@ class MandatoryOrchestrationTest(unittest.TestCase):
     def test_manual_replan_uses_owner_and_keeps_pause_and_auto_flags(self):
         self.start()
         self.strategy.set_auto_replan_enabled(False)
-        self.strategy._trading_paused = True
+        self.strategy.trading_controller.set_pause(TradingPause(indefinite=True))
         self.strategy.request_replanning()
         self.assertEqual(self.planner.requests, [])
         self.advance()

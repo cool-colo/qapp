@@ -580,11 +580,6 @@ class TargetQuantityStrategy(TargetStateOwner, Strategy):
         self._preopen_latency_sample: PreopenLatencySample | None = None
         self._preopen_latency_persister: Callable[[PreopenLatencySample], None] | None = None
         self._convergence_suspended = False
-        # Persistent manual-pause flag, controlled via the live-node control API.
-        # When set, ordinary convergence is skipped, but a manual SELL still runs
-        # because its typed trigger bypasses the pause without clearing it.
-        # Loaded from MySQL at node startup; mutated only by set_trading_paused.
-        self._trading_paused = False
         self._replanning_blocked = False
         self._trading_action_lock = threading.RLock()
         self._execution_activity = 0
@@ -1144,11 +1139,9 @@ class TargetQuantityStrategy(TargetStateOwner, Strategy):
     def control_converge_lock(self) -> threading.Lock:
         return self._converge_lock
 
-    def control_set_paused_flag(self, paused: bool) -> None:
-        self._trading_paused = bool(paused)
-        # Keep the suspend guard consistent so update_target_quantities' early-return
-        # matches the pause state outside the on_bar window handling.
-        self._convergence_suspended = self._trading_paused
+    @property
+    def _trading_paused(self) -> bool:
+        return self._trading_controller.is_paused()
 
     def control_set_target_updates_paused_flag(self, paused: bool) -> None:
         self._target_updates_paused = bool(paused)
@@ -1466,12 +1459,12 @@ class TargetQuantityStrategy(TargetStateOwner, Strategy):
             )
             self._set_authoritative_open(instrument_id, trading_date, float(bar.open))
         within_window = self._within_trading_window()
-        # Suspend during on_target_bar if outside the window OR manually paused, so
-        # update_target_quantities' early-return stays consistent. Restore to the
-        # persistent pause flag (not False) so a paused strategy keeps its guard.
-        self._convergence_suspended = (not within_window) or self._trading_paused
-        self.on_target_bar(bar)
-        self._convergence_suspended = self._trading_paused
+        previous_suspension = self._convergence_suspended
+        self._convergence_suspended = previous_suspension or not within_window
+        try:
+            self.on_target_bar(bar)
+        finally:
+            self._convergence_suspended = previous_suspension
         self._converge_to_target(
             current_date=trading_date,
             trigger=ConvergenceTrigger.BAR,

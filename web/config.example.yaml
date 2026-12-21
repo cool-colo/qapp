@@ -15,7 +15,7 @@
 # is off.
 sell_enabled: ${WEB_SELL_ENABLED:-false}
 
-# 4-character PIN required to confirm the 交易管理/控制 write actions (暂停交易 / 恢复交易 /
+# 4-character PIN required to confirm the 交易管理/控制 write actions (暂停今日交易 / 持续暂停交易 / 恢复交易 /
 # 全部卖出 and the per-row 卖出), and required for deleting a 变更记录. Blank/absent
 # disables the trading-control PIN prompt, but significant-change records cannot be
 # deleted until a PIN is configured. The value never reaches the browser; endpoints

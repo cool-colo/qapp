@@ -39,6 +39,7 @@ from strategies.target_quantities import OrderQuoteState
 from strategies.target_quantities import PriceTrendSample
 from strategies.pricing import SameSideBestBuyPriceStrategy
 from strategies.pricing import SameSideBestSellPriceStrategy
+from strategies.trading_control import TradingController
 
 
 INST_A = InstrumentId.from_str("000001.SZ.QMT")
@@ -314,6 +315,9 @@ class FakeMsgBus:
 
 
 class TestableTargetQuantityStrategy:
+    _trading_paused = TargetQuantityStrategy._trading_paused
+    control_clock_date = TargetQuantityStrategy.control_clock_date
+    control_log = TargetQuantityStrategy.control_log
     _UP_LIMIT_KEYS = TargetQuantityStrategy._UP_LIMIT_KEYS
     _DOWN_LIMIT_KEYS = TargetQuantityStrategy._DOWN_LIMIT_KEYS
     _FULL_TICK_REFRESH_TIMER = TargetQuantityStrategy._FULL_TICK_REFRESH_TIMER
@@ -641,7 +645,7 @@ class TargetQuantityStrategyTest(unittest.TestCase):
         strategy._last_quote_tick_ts_event = book_ts
         strategy._last_market_data_ts_event = book_ts
         strategy._convergence_suspended = False
-        strategy._trading_paused = False
+        strategy._trading_controller = TradingController(strategy)
         strategy._replanning_blocked = False
         strategy._trading_action_lock = threading.RLock()
         strategy._execution_activity = 0

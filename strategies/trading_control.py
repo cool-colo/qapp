@@ -7,8 +7,8 @@ engine. It is driven from the live-node control-server thread and talks to the
 strategy through the narrow ``TradingControlHost`` protocol below — it never reaches
 into strategy internals directly.
 
-Thread-safety: the controller runs on the control-server thread. Setting the pause
-flag is an atomic bool write. ``manual_sell`` serializes its target mutation against
+Thread-safety: the controller publishes an immutable pause state to the strategy.
+``manual_sell`` serializes its target mutation against
 the trading thread's convergence via the host's convergence lock (acquired blocking
 with a timeout so a manual sell is not silently dropped mid-convergence), releases it
 before requesting convergence (the host re-acquires the same non-reentrant lock), and
@@ -18,6 +18,7 @@ uses a manual trigger so the sell runs even while paused.
 from __future__ import annotations
 
 import threading
+from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
 from typing import Protocol
@@ -36,9 +37,6 @@ class TradingControlHost(Protocol):
 
     # Convergence serialization lock (a non-reentrant ``threading.Lock``).
     control_converge_lock: threading.Lock
-
-    def control_set_paused_flag(self, paused: bool) -> None:
-        """Set the persistent pause guard the convergence chokepoint consults."""
 
     def control_set_target_updates_paused_flag(self, paused: bool) -> None:
         """Set the guard that freezes automatic target acceptance (refresh/snapshot)."""
@@ -87,25 +85,45 @@ SELL_REASON = "manual_sell"
 SELL_ALL_REASON = "manual_sell_all"
 
 
+@dataclass(frozen=True)
+class TradingPause:
+    indefinite: bool = False
+    pause_date: date | None = None
+
+    def mode(self, current_date: date) -> str:
+        if self.indefinite:
+            return "indefinite"
+        if self.pause_date == current_date:
+            return "today"
+        return "running"
+
+
 class TradingController:
     """Owns manual-pause state and manual-sell orchestration for one strategy."""
 
     def __init__(self, host: TradingControlHost, lock_timeout: float = 5.0) -> None:
         self._host = host
         self._lock_timeout = lock_timeout
-        self._paused = False
+        self._pause = TradingPause()
 
     # ------------------------------------------------------------------
     # Pause / resume
     # ------------------------------------------------------------------
-    def set_paused(self, paused: bool) -> None:
-        """Set the manual-pause flag (atomic) and mirror it into the host guard."""
-        self._paused = bool(paused)
-        self._host.control_set_paused_flag(self._paused)
-        self._host.control_log(f"trading_paused set to {self._paused}")
+    @property
+    def pause(self) -> TradingPause:
+        return self._pause
+
+    def set_pause(self, pause: TradingPause) -> None:
+        self._pause = pause
+        self._host.control_log(
+            f"trading pause set: indefinite={pause.indefinite} date={pause.pause_date}"
+        )
 
     def is_paused(self) -> bool:
-        return self._paused
+        pause = self._pause
+        return pause.indefinite or (
+            pause.pause_date is not None and pause.pause_date == self._host.control_clock_date()
+        )
 
     # ------------------------------------------------------------------
     # Pause / resume automatic target updates

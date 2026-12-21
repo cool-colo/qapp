@@ -3924,7 +3924,8 @@ function renderMinuteTradeLoss(view, payload, message = null) {
   const statusMessages = {
     missing_preopen_target: "暂无当天目标快照",
     missing_preopen_positions: "暂无当天 09:24 before_auction 持仓快照",
-    no_trades: "所选目标与盘前持仓一致，无计划交易",
+    missing_planning_positions: "所选规划缺少规划时的实际持仓",
+    no_trades: "所选目标与基准持仓一致，无计划交易",
   };
   const points = payload ? payload.points || [] : [];
   const stocks = payload ? payload.stock_series || [] : [];
@@ -4091,7 +4092,12 @@ async function loadMinuteTradeLoss(view, path, params) {
       (payload.target_plans || []).map((plan) => `<option value="${escapeHtml(plan.request_id)}">${escapeHtml(plan.planning_time)} · ${escapeHtml(plan.target_version)}</option>`).join("");
     planSelect.value = requestId;
     planSelect.disabled = !(payload.target_plans || []).length;
-    planTime.textContent = payload.planning_time ? `规划落库时间：${payload.planning_time} · 持仓基准：09:24 before_auction` : "";
+    const positionBasis = {
+      before_auction: "09:24 竞价前持仓",
+      planning_inputs: "规划时实际持仓",
+    }[payload.position_snapshot_type];
+    planTime.textContent = payload.planning_time && positionBasis
+      ? `规划落库时间：${payload.planning_time} · 持仓基准：${positionBasis}` : "";
     renderMinuteTradeLoss(view, payload);
   } catch (e) {
     if (!isCurrent()) return;
@@ -4429,8 +4435,8 @@ $("#si-auto").addEventListener("change", (e) => {
 // ---------------------------------------------------------------------------
 // Trading control tab (交易管理) — suspend / resume / sell-all + audit log
 // ---------------------------------------------------------------------------
-const CTRL_LOG_COLS = ["ts", "action", "detail_json", "result"];
-const CTRL_LOG_HEADERS = { ts: "时间", action: "操作", detail_json: "详情", result: "结果" };
+const CTRL_LOG_COLS = ["ts", "action", "detail", "result"];
+const CTRL_LOG_HEADERS = { ts: "时间", action: "操作", detail: "详情", result: "结果" };
 let ctrlReplanTimer = null;
 
 async function loadControl() {
@@ -4442,6 +4448,7 @@ async function loadControl() {
   if (!hasNodeApi()) {
     $("#ctrl-state").textContent = "未配置节点";
     $("#ctrl-state").className = "ctrl-value";
+    $("#ctrl-suspend-today").disabled = true;
     $("#ctrl-suspend").disabled = $("#ctrl-resume").disabled = true;
     $("#ctrl-tu-state").textContent = "未配置节点";
     $("#ctrl-tu-state").className = "ctrl-value";
@@ -4457,10 +4464,13 @@ async function loadControl() {
     const st = await api("/api/control/state",
       { account: state.account.account_id, trader: state.account.trader_id });
     const paused = !!st.trading_paused;
+    const pauseMode = st.trading_pause_mode;
     const b = $("#ctrl-state");
-    b.textContent = paused ? "已暂停" : "运行中";
+    b.textContent = pauseMode === "today" ? `已暂停今日（${st.trading_pause_date}）` :
+      (paused ? "持续暂停" : "运行中");
     b.className = "ctrl-value " + (paused ? "neg" : "pos");
-    $("#ctrl-suspend").disabled = paused;
+    $("#ctrl-suspend-today").disabled = pauseMode !== "running";
+    $("#ctrl-suspend").disabled = paused && pauseMode !== "today";
     $("#ctrl-resume").disabled = !paused;
     const tuPaused = !!st.target_updates_paused;
     const tb = $("#ctrl-tu-state");
@@ -4477,7 +4487,10 @@ async function loadControl() {
     $("#ctrl-auto-replan-on").disabled = st.auto_replan_enabled;
     setSellAllEnabled(state.sellEnabled && !st.replanning, st.replanning ? "重新规划进行中" : "");
     if (st.replanning) ctrlReplanTimer = setTimeout(loadControl, 1000);
-    renderTable("#ctrl-log", st.recent_actions || [], {
+    const actions = (st.recent_actions || []).map(row => ({
+      ...row, detail: row.detail == null ? "" : JSON.stringify(row.detail),
+    }));
+    renderTable("#ctrl-log", actions, {
       columns: CTRL_LOG_COLS, headers: CTRL_LOG_HEADERS,
     });
   } catch (e) {
@@ -4512,8 +4525,10 @@ async function controlPost(path, { title, bodyHtml, danger = false, extraParams 
     loadControl();
   } catch (e) { toast(e.message); }
 }
+$("#ctrl-suspend-today").addEventListener("click", () =>
+  controlPost("/api/control/suspend_today", { title: "确认暂停今日交易", bodyHtml: "暂停该账户<b>今日</b>的自动交易。日期切换后自动恢复；已发委托按现有规则处理。" }));
 $("#ctrl-suspend").addEventListener("click", () =>
-  controlPost("/api/control/suspend", { title: "确认暂停交易", bodyHtml: "确认<b>暂停</b>该账户的自动交易？" }));
+  controlPost("/api/control/suspend", { title: "确认持续暂停交易", bodyHtml: "暂停该账户的自动交易，直到手动恢复。" }));
 $("#ctrl-resume").addEventListener("click", () =>
   controlPost("/api/control/resume", { title: "确认恢复交易", bodyHtml: "确认<b>恢复</b>该账户的自动交易？" }));
 $("#ctrl-tu-pause").addEventListener("click", () =>

@@ -427,7 +427,7 @@
         <div id="rt-trades" class="rt-sub-panel"></div>
         <div id="rt-pending" class="rt-sub-panel">
           <div id="rt-pending-projection"></div>
-          <div class="pending-section-title">盘前计划交易损失（bp）</div>
+          <div class="pending-section-title">计划交易损失（bp）</div>
           <div id="rt-loss-view"></div>
           <div id="rt-pending-stocks" hidden>
             <div class="pending-section-title">待交易股票</div>
@@ -465,7 +465,7 @@
               <details class="ctrl-sop-item">
                 <summary>股票清仓（模拟盘，操作未验证）</summary>
                 <ol>
-                  <li>暂停交易</li>
+                  <li>持续暂停交易</li>
                   <li>暂停目标更新</li>
                   <li>全部卖出</li>
                   <li>查看当前目标</li>
@@ -476,7 +476,7 @@
               <details class="ctrl-sop-item">
                 <summary>股票清仓（实盘）</summary>
                 <ol>
-                  <li>暂停交易</li>
+                  <li>持续暂停交易</li>
                   <li>暂停目标更新</li>
                   <li>盘前点全部卖出</li>
                   <li>查看当前目标</li>
@@ -493,7 +493,7 @@
                 </ol>
               </details>
               <details class="ctrl-sop-item">
-                <summary>第二天需要恢复交易（盘后操作）</summary>
+                <summary>持续暂停后，第二天需要恢复交易（盘后操作）</summary>
                 <ol>
                   <li>恢复交易</li>
                   <li>恢复目标更新</li>
@@ -514,7 +514,8 @@
                 <b id="ctrl-state" class="ctrl-value">—</b>
               </div>
               <div class="ctrl-card-actions">
-                <button id="ctrl-suspend">暂停交易</button>
+                <button id="ctrl-suspend-today" disabled>暂停今日交易</button>
+                <button id="ctrl-suspend">持续暂停交易</button>
                 <button id="ctrl-resume">恢复交易</button>
               </div>
             </div>
@@ -680,7 +681,7 @@
   <template id="minute-loss-template">
     <label>规划目标 <select data-loss-id="loss-plan"><option value="">最新规划</option></select></label>
     <span data-loss-id="loss-plan-time" class="trade-summary-meta"></span>
-    <div class="pending-loss-note">交易数量＝所选规划目标－09:24 before_auction 持仓；盘前持有但不在所选目标中的股票按清仓计算，成交后仍纳入估算。<br />损失 bp＝[买入数量×（分钟收盘价－开盘价）＋卖出数量×（开盘价－分钟收盘价）] / 买卖开盘总金额×10000。正值表示损失，负值表示价格改善。</div>
+    <div class="pending-loss-note">交易数量＝所选规划目标－基准持仓。集合竞价规划采用竞价前持仓，其余规划采用归档中的规划时实际持仓。基准持有但不在目标中的股票按清仓计算，同一规划的交易数量在成交后保持固定。<br />损失 bp＝[买入数量×（分钟收盘价－开盘价）＋卖出数量×（开盘价－分钟收盘价）] / 买卖开盘总金额×10000。正值表示损失，负值表示价格改善。</div>
     <div data-loss-id="trade-loss-meta" class="trade-summary-meta"></div>
     <div class="subbar trade-loss-controls">
       <div class="subbar-controls">

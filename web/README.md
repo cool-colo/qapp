@@ -33,18 +33,20 @@ A local, read-only dashboard for the live trading data this repo persists:
   loss rates. It requests only those stock codes from the node's generic
   `/realtime/ticks?stock_codes=...` API, backed by the per-second strategy market
   snapshot; it does not download the whole-market snapshot. Below it, a minute-level
-  **盘前计划交易损失（bp）** curve uses the selected committed planning archive from
-  `live_target_plan` (latest by default, with its planning persistence time displayed)
-  minus `before_auction` `live_position_snapshot.volume`, taking the union
-  of both stock sets. Historical planning requests can be selected independently.
-  Holdings absent from the latest targets are full sells, including stop-loss exits.
-  Completed trades remain in the estimate; a new target version updates the book
-  on refresh. Each minute's `close` from `ricequant_stock_minute_realtime`
+  **计划交易损失（bp）** curve uses the selected committed planning archive from
+  `live_target_plan` (latest by default, with its planning persistence time displayed).
+  Trade quantities equal the selected targets minus the holding baseline. Opening
+  auction plans use `before_auction` `live_position_snapshot.volume`. Other plans
+  use `inputs.actual_holdings` captured when the plan was made. Holdings absent
+  from the selected targets are full sells, including stop-loss exits. The trade
+  quantities stay fixed for each planning request even after fills. Each minute's
+  `close` from `ricequant_stock_minute_realtime`
   is compared with the opening bar's `open`; loss bp uses the constant gross opening
   buy-plus-sell notional. The latest whole observation is selected per minute; missing
-  prices leave gaps rather than changing the book or denominator. Missing preopen
-  snapshots are shown explicitly; an empty position book requires a zero-market-value
-  preopen asset snapshot. The curve loads independently of the live-node view.
+  prices leave gaps rather than changing the book or denominator. Missing holding
+  baselines are shown explicitly. An empty auction position snapshot requires a
+  zero-market-value preopen asset snapshot. The curve loads independently of the
+  live-node view, and the historical snapshot view uses the same holding baselines.
   Two checkboxes overlay each stock's price change bp (right axis) and its weighted,
   side-aware contribution to total loss bp (left axis). The stock picker changes
   visibility only: weights always use all planned buy and sell opening notionals.
@@ -298,6 +300,13 @@ For BigQMT, `/api/strategy/info` and `/api/strategy/signals` expose the selected
 database and table, `signal_source` (`primary`, `backup`, or `none`), `signal_date`,
 and `signal_loaded_at`. If startup has only historical data, the signal list is
 empty and the configured primary table remains the default for historical reports.
+
+In **交易管理**, **暂停今日交易** pauses automatic trading through the current
+exchange-local date, including across a same-day node restart. **持续暂停交易**
+stays active until **恢复交易** is pressed. Both use the existing order handling
+for a trading pause. Target updates have their own controls. The live node adds
+the nullable `live_control_state.trading_pause_date` column through its startup
+schema initialization, so its MySQL user needs `ALTER` on existing installations.
 
 **Selling is opt-in.** `sell_enabled` in the config (**default false**, also settable as
 `WEB_SELL_ENABLED=true`) gates every sell action: `GET /api/config` exposes the flag so

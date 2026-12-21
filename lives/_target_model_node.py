@@ -32,6 +32,7 @@ from monitoring.dingtalk_alert import FixedTimeEventReporter
 from strategies.model_prediction_targets import TargetModelPredictionsStrategy
 from strategies.model_prediction_targets import TargetModelPredictionsStrategyConfig
 from strategies.strategy_params import StrategyParams
+from strategies.trading_control import TradingPause
 from nautilus_trader.common.enums import LogColor
 
 
@@ -728,10 +729,10 @@ def build_target_model_node(
             charset="utf8mb4",
             autocommit=False,
         )
-        paused = control_writer.load_trading_paused(str(args.account_id), str(args.trader_id))
+        pause = TradingPause(*control_writer.load_trading_pause(str(args.account_id), str(args.trader_id)))
         # Safe to apply directly here: this runs before node.run(), so it is
         # uncontended by the trading thread.
-        strategy.trading_controller.set_paused(bool(paused))
+        strategy.trading_controller.set_pause(pause)
         target_updates_paused = control_writer.load_target_updates_paused(
             str(args.account_id), str(args.trader_id)
         )
@@ -740,7 +741,7 @@ def build_target_model_node(
         if auto_replan is not None:
             strategy.set_auto_replan_enabled(auto_replan)
         node.get_logger().info(
-            f"Loaded trading_paused={paused} "
+            f"Loaded trading_pause_mode={pause.mode(strategy.control_clock_date())} "
             f"target_updates_paused={target_updates_paused} from live_control_state",
             color=LogColor.GREEN,
         )

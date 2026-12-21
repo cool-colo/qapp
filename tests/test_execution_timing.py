@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+import pandas as pd
 
 from nautilus_trader.model.enums import OrderSide
 
@@ -15,6 +16,7 @@ from strategies.convergence import ConvergenceTrigger
 from strategies.execution_timing import ExecutionTiming
 from strategies.target_quantities import TargetQuantityStrategy
 from strategies.target_quantities import TargetQuantityStrategyConfig
+from strategies.trading_control import TradingPause
 from tests import test_target_quantities as fixtures
 
 
@@ -115,7 +117,7 @@ def test_pending_count_reports_other_queued_tasks():
 def test_skipped_cycles_are_recorded_without_orders(reason):
     strategy = fixtures.TargetQuantityStrategyTest().make_strategy()
     if reason == "trading_paused":
-        strategy._trading_paused = True
+        strategy._trading_controller.set_pause(TradingPause(indefinite=True))
     elif reason == "outside_execution_window":
         strategy._within_execution_window = lambda ts_event=None: False
         strategy._within_cancel_window = lambda ts_event=None: False
@@ -126,12 +128,32 @@ def test_skipped_cycles_are_recorded_without_orders(reason):
     finally:
         if reason == "lock_busy":
             strategy._converge_lock.release()
+
     assert len(strategy.convergence_events) == 1
     event = strategy.convergence_events[0]
     assert (event.status, event.reason) == ("skipped", reason)
     assert event.execution_duration_ns is not None
     assert not strategy.submitted_orders
     assert strategy._execution_timing.active is None
+
+
+def test_dated_pause_expires_before_the_next_convergence_cycle():
+    strategy = fixtures.TargetQuantityStrategyTest().make_strategy()
+    friday = date(2026, 7, 3)
+    monday = date(2026, 7, 6)
+    strategy._trading_controller.set_pause(TradingPause(pause_date=friday))
+    strategy._within_execution_window = lambda ts_event=None: True
+    strategy._within_cancel_window = lambda ts_event=None: False
+    strategy._target_version = ""
+
+    strategy.clock.now = pd.Timestamp("2026-07-03 14:30:00", tz="Asia/Shanghai").tz_convert("UTC")
+    strategy._converge_to_target(friday, ConvergenceTrigger.TIMER)
+    assert strategy.convergence_events[-1].reason == "trading_paused"
+    strategy.clock.now = pd.Timestamp("2026-07-04 00:00:00", tz="Asia/Shanghai").tz_convert("UTC")
+    assert not strategy._trading_paused
+    strategy.clock.now = pd.Timestamp("2026-07-06 09:30:00", tz="Asia/Shanghai").tz_convert("UTC")
+    strategy._converge_to_target(monday, ConvergenceTrigger.TIMER)
+    assert strategy.convergence_events[-1].reason == "no_target_version"
 
 
 def test_exception_and_task_cancellation_record_completion_and_restore_context():

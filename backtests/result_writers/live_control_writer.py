@@ -5,13 +5,12 @@ Mirrors the small engine/connection plumbing of ``LiveSnapshotWriter`` (a SQLAlc
 QueuePool over pymysql, so concurrent callers on different threads never share a
 socket). Two tables:
 
-- ``live_control_state`` — the current pause flag per (account, trader), loaded at
+- ``live_control_state`` — the current pause settings per (account, trader), loaded at
   node startup so a manual pause survives a restart.
 - ``live_control_action_log`` — an append-only audit trail of control actions
   (suspend / resume / sell / sell_all) with the request detail and result summary.
 
-The writer is best-effort at the call sites: a MySQL outage must never block trading,
-so callers wrap construction/loads in try/except and degrade to in-memory state.
+Startup loads are best-effort. A dated pause command requires a successful state write.
 """
 
 from __future__ import annotations
@@ -47,6 +46,7 @@ CREATE TABLE IF NOT EXISTS `live_control_state` (
   `account_id`     VARCHAR(64)  NOT NULL,
   `trader_id`      VARCHAR(64)  NOT NULL,
   `trading_paused` TINYINT(1)   NOT NULL DEFAULT 0,
+  `trading_pause_date` DATE NULL DEFAULT NULL,
   `target_updates_paused` TINYINT(1) NOT NULL DEFAULT 0,
   `auto_replan_enabled` TINYINT(1) NULL DEFAULT NULL,
   `updated_at`     DATETIME     NOT NULL,
@@ -145,6 +145,7 @@ class LiveControlWriter:
     def create_tables(self) -> None:
         for statement in CREATE_CONTROL_TABLES_SQL:
             self._execute(statement, ())
+        self._ensure_trading_pause_date_column()
         self._ensure_target_updates_paused_column()
         rows = self._query("SELECT COUNT(*) FROM information_schema.COLUMNS "
                            "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='live_control_state' "
@@ -152,6 +153,24 @@ class LiveControlWriter:
         if not rows or int(rows[0][0]) == 0:
             self._execute("ALTER TABLE `live_control_state` ADD COLUMN `auto_replan_enabled` "
                           "TINYINT(1) NULL DEFAULT NULL", ())
+
+    def _ensure_trading_pause_date_column(self) -> None:
+        rows = self._query(
+            "SELECT COUNT(*) FROM information_schema.COLUMNS "
+            "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='live_control_state' "
+            "AND COLUMN_NAME='trading_pause_date'",
+            (),
+        )
+        if rows and int(rows[0][0]) > 0:
+            return
+        try:
+            self._execute(
+                "ALTER TABLE `live_control_state` ADD COLUMN `trading_pause_date` DATE NULL DEFAULT NULL",
+                (),
+            )
+        except Exception as exc:
+            if exc.args[:1] != (1060,):
+                raise
 
     def _ensure_target_updates_paused_column(self) -> None:
         """Idempotently add ``target_updates_paused`` to a pre-existing table.
@@ -189,24 +208,28 @@ class LiveControlWriter:
                       "`updated_at`=VALUES(`updated_at`)", (account_id, trader_id, int(enabled), datetime.now()))
 
 
-    def load_trading_paused(self, account_id: str, trader_id: str) -> bool:
+    def load_trading_pause(self, account_id: str, trader_id: str) -> tuple[bool, date | None]:
         rows = self._query(
-            "SELECT `trading_paused` FROM `live_control_state` "
+            "SELECT `trading_paused`,`trading_pause_date` FROM `live_control_state` "
             "WHERE `account_id`=%s AND `trader_id`=%s",
             (account_id, trader_id),
         )
         if not rows:
-            return False
-        return bool(rows[0][0])
+            return False, None
+        indefinite, pause_date = rows[0]
+        return bool(indefinite), pause_date
 
-    def set_trading_paused(self, account_id: str, trader_id: str, paused: bool) -> None:
+    def set_trading_pause(
+        self, account_id: str, trader_id: str, indefinite: bool, pause_date: date | None,
+    ) -> None:
         self._execute(
             "INSERT INTO `live_control_state` "
-            "(`account_id`,`trader_id`,`trading_paused`,`updated_at`) "
-            "VALUES (%s,%s,%s,%s) "
+            "(`account_id`,`trader_id`,`trading_paused`,`trading_pause_date`,`updated_at`) "
+            "VALUES (%s,%s,%s,%s,%s) "
             "ON DUPLICATE KEY UPDATE "
-            "`trading_paused`=VALUES(`trading_paused`), `updated_at`=VALUES(`updated_at`)",
-            (account_id, trader_id, 1 if paused else 0, datetime.now()),
+            "`trading_paused`=VALUES(`trading_paused`), "
+            "`trading_pause_date`=VALUES(`trading_pause_date`), `updated_at`=VALUES(`updated_at`)",
+            (account_id, trader_id, int(indefinite), pause_date, datetime.now()),
         )
 
     def load_target_updates_paused(self, account_id: str, trader_id: str) -> bool:

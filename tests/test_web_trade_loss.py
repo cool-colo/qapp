@@ -15,7 +15,7 @@ from fastapi import HTTPException
 from web.app import auction_trade_loss, list_dates, realtime_trade_loss, snapshot_trade_loss
 from web.trade_loss_report import (
     build_minute_trade_loss,
-    build_preopen_trade_book,
+    build_trade_book,
     minute_loss_query,
     query_auction_trade_loss,
     query_minute_trade_loss,
@@ -49,12 +49,18 @@ class FakeMySql:
         self.positions = POSITIONS if positions is None else positions
         self.assets = [] if assets is None else assets
         self.calls = []
+        self.plans = [{
+            "request_id": "p1", "target_version": "v1", "updated_at": "2026-11-13 09:24:30",
+            "payload": json.dumps({
+                "inputs": {"context": {"stage": "opening_auction"}},
+                "quantities": {row["stock_code"] + ".BIGQMT": row["target_qty"] for row in self.targets},
+            }),
+        }] if self.targets else []
 
     def query(self, sql, params):
         self.calls.append((sql, params))
         if "FROM live_target_plan" in sql:
-            return [{"request_id": "p1", "target_version": "v1", "updated_at": "2026-11-13 09:24:30",
-                     "payload": json.dumps({"quantities": {row["stock_code"] + ".BIGQMT": row["target_qty"] for row in self.targets}})}] if self.targets else []
+            return self.plans
         if "FROM live_position_snapshot" in sql:
             return self.positions
         if "FROM live_asset_snapshot" in sql:
@@ -227,7 +233,7 @@ def test_auction_range_endpoint_handles_empty_and_inverted_ranges():
 
 
 def test_fixed_book_includes_stop_loss_exits_and_ignores_completed_live_quantities():
-    book = build_preopen_trade_book(TARGETS, POSITIONS)
+    book = build_trade_book(TARGETS, POSITIONS)
 
     assert book == [
         {"stock_code": "000001.SZ", "side": "BUY", "preopen_qty": 0, "target_qty": 100, "trade_qty": 100},
@@ -237,11 +243,11 @@ def test_fixed_book_includes_stop_loss_exits_and_ignores_completed_live_quantiti
     # All live current_qty values already equal target_qty, but the preopen
     # rebalance remains unchanged after execution has completed.
     changed = [{**row, "current_qty": 9999} for row in TARGETS]
-    assert build_preopen_trade_book(changed, POSITIONS) == book
+    assert build_trade_book(changed, POSITIONS) == book
 
 
 def test_minute_close_loss_uses_fixed_open_gross_notional_and_side_sign():
-    book = build_preopen_trade_book(TARGETS, POSITIONS)
+    book = build_trade_book(TARGETS, POSITIONS)
     result = build_minute_trade_loss(book, list(reversed(MINUTES)))
 
     assert result["open_amount"] == 4500.0
@@ -259,7 +265,7 @@ def test_minute_close_loss_uses_fixed_open_gross_notional_and_side_sign():
 
 def test_missing_minute_never_drops_a_stock_or_changes_denominator():
     minutes = [row for row in MINUTES if not (row["order_book_id"] == "300002.XSHE" and "09:32" in row["ts"])]
-    result = build_minute_trade_loss(build_preopen_trade_book(TARGETS, POSITIONS), minutes)
+    result = build_minute_trade_loss(build_trade_book(TARGETS, POSITIONS), minutes)
 
     assert result["stock_count"] == 3
     assert result["open_amount"] == 4500.0
@@ -271,7 +277,7 @@ def test_missing_minute_never_drops_a_stock_or_changes_denominator():
 
 def test_late_first_bar_open_is_not_used_as_daily_open():
     minutes = [row for row in MINUTES if not (row["order_book_id"] == "300002.XSHE" and "09:31" in row["ts"])]
-    result = build_minute_trade_loss(build_preopen_trade_book(TARGETS, POSITIONS), minutes)
+    result = build_minute_trade_loss(build_trade_book(TARGETS, POSITIONS), minutes)
 
     assert result["missing_open_stock_codes"] == ["300002.SZ"]
     assert result["open_amount"] is None
@@ -283,7 +289,7 @@ def test_whole_missing_minute_is_a_gap_and_lunch_is_not_a_trading_minute():
         {**row, "ts": "2026-11-13 13:01:00"} if "09:32" in row["ts"] else row
         for row in MINUTES
     ]
-    result = build_minute_trade_loss(build_preopen_trade_book(TARGETS, POSITIONS), minutes)
+    result = build_minute_trade_loss(build_trade_book(TARGETS, POSITIONS), minutes)
     points = {point["ts"][11:16]: point for point in result["points"]}
     assert points["09:32"]["loss_bps"] is None
     assert points["09:32"]["priced_count"] == 0
@@ -294,7 +300,7 @@ def test_whole_missing_minute_is_a_gap_and_lunch_is_not_a_trading_minute():
 @pytest.mark.parametrize("close", [None, 0, -1, float("nan"), float("inf")])
 def test_invalid_close_produces_a_gap(close):
     minutes = [{**row, "close": close} if row["order_book_id"] == "300002.XSHE" else row for row in MINUTES]
-    result = build_minute_trade_loss(build_preopen_trade_book(TARGETS, POSITIONS), minutes)
+    result = build_minute_trade_loss(build_trade_book(TARGETS, POSITIONS), minutes)
     assert result["open_amount"] == 4500.0
     assert all(point["loss_bps"] is None for point in result["points"])
 
@@ -333,8 +339,17 @@ def test_archived_target_selection_uses_one_complete_book_and_planning_time():
             trade_date TEXT, status TEXT, request_id TEXT, target_version TEXT, payload TEXT
         )""")
         rows = [
-            (1, "09:24:00", "A1", "T1", "2026-11-13", "committed", "old", "z-old", json.dumps({"quantities": {"000001.SZ.BIGQMT": 100, "300001.SZ.BIGQMT": 100}})),
-            (2, "11:00:00", "A1", "T1", "2026-11-13", "committed", "new", "a-new", json.dumps({"quantities": {"000001.SZ.BIGQMT": 200, "600000.SH.BIGQMT": 100}})),
+            (1, "09:24:00", "A1", "T1", "2026-11-13", "committed", "old", "z-old", json.dumps({
+                "inputs": {"context": {"stage": "opening_auction"}},
+                "quantities": {"000001.SZ.BIGQMT": 100, "300001.SZ.BIGQMT": 100},
+            })),
+            (2, "13:00:00", "A1", "T1", "2026-11-13", "committed", "new", "a-new", json.dumps({
+                "inputs": {
+                    "context": {"stage": "continuous"},
+                    "actual_holdings": {"000001.SZ.BIGQMT": 100, "300001.SZ.BIGQMT": 100},
+                },
+                "quantities": {"000001.SZ.BIGQMT": 200, "600000.SH.BIGQMT": 100},
+            })),
             (3, "15:00:00", "A2", "T1", "2026-11-13", "committed", "other", "other", json.dumps({"quantities": {}})),
             (4, "15:00:00", "A1", "T1", "2026-11-13", "failed", "failed", "failed", json.dumps({"quantities": {}})),
         ]
@@ -351,20 +366,79 @@ def test_archived_target_selection_uses_one_complete_book_and_planning_time():
         mysql = PlanTableMySql()
         result = query_report(mysql, FakeClickHouse(minutes=[]))
         assert result["target_versions"] == ["a-new"]
-        assert result["planning_time"] == "11:00:00"
+        assert result["planning_time"] == "13:00:00"
         assert result["selected_request_id"] == "new"
-        assert len(result["target_plans"]) == 2
+        assert result["position_snapshot_type"] == "planning_inputs"
+        assert result["target_plans"] == [
+            {"request_id": "new", "target_version": "a-new", "planning_time": "13:00:00"},
+            {"request_id": "old", "target_version": "z-old", "planning_time": "09:24:00"},
+        ]
         trades = {row["stock_code"]: row for row in result["trades"]}
-        assert trades["000001.SZ"]["trade_qty"] == 200
+        assert trades["000001.SZ"]["trade_qty"] == 100
         assert trades["300001.SZ"]["target_qty"] == 0
+        assert trades["600000.SH"]["side"] == "BUY"
+        assert "300002.SZ" not in trades
         old = query_minute_trade_loss(mysql, FakeClickHouse(minutes=[]), account="A1", trader="T1",
                                     trading_date="2026-11-13", request_id="old")
         assert old["target_versions"] == ["z-old"]
         assert old["planning_time"] == "09:24:00"
+        assert old["position_snapshot_type"] == "before_auction"
         assert "300001.SZ" not in {row["stock_code"] for row in old["trades"]}
         with pytest.raises(ValueError, match="does not exist"):
             query_minute_trade_loss(mysql, FakeClickHouse(), account="A1", trader="T1",
                                    trading_date="2026-11-13", request_id="other")
+
+
+def test_afternoon_replan_excludes_auction_fills_from_its_seven_planned_trades():
+    auction_sells = [f"00000{index}.SZ" for index in range(1, 5)]
+    auction_buy = "000005.SZ"
+    planned_sells = [f"60000{index}.SH" for index in range(1, 5)]
+    planned_buys = [f"60000{index}.SH" for index in range(5, 8)]
+    mysql = FakeMySql(positions=[{"stock_code": code, "volume": 100} for code in auction_sells + planned_sells])
+    targets = planned_buys + [auction_buy]
+    mysql.plans.insert(0, {
+        "request_id": "afternoon", "target_version": "v2", "updated_at": "2026-11-13 13:30:00",
+        "payload": {
+            "inputs": {
+                "context": {"stage": "continuous"},
+                "actual_holdings": {f"{code}.BIGQMT": 100 for code in planned_sells + [auction_buy]},
+            },
+            "quantities": {f"{code}.BIGQMT": 100 for code in targets},
+        },
+    })
+    clickhouse = FakeClickHouse(minutes=[])
+    result = query_report(mysql, clickhouse)
+
+    auction_baseline = build_trade_book(
+        [{"stock_code": code, "target_qty": 100} for code in targets], mysql.positions,
+    )
+    assert len(auction_baseline) == 12
+    assert result["stock_count"] == 7
+    assert result["buy_count"] == 3 and result["sell_count"] == 4
+    assert [row["stock_code"] for row in result["trades"]] == planned_sells + planned_buys
+    assert len(mysql.calls) == 1
+    assert all(".XSHE" not in sql for sql in clickhouse.calls)
+
+
+@pytest.mark.parametrize(("holdings", "expected_status", "expected_count"), [
+    (None, "missing_planning_positions", 0),
+    ({}, "ok", 3),
+])
+def test_replan_distinguishes_missing_holdings_from_empty_holdings(holdings, expected_status, expected_count):
+    mysql = FakeMySql()
+    payload = json.loads(mysql.plans[0]["payload"])
+    payload["inputs"]["context"]["stage"] = "continuous"
+    if holdings is not None:
+        payload["inputs"]["actual_holdings"] = holdings
+    mysql.plans[0]["payload"] = payload
+    clickhouse = FakeClickHouse(minutes=[])
+
+    result = query_report(mysql, clickhouse)
+
+    assert result["status"] == expected_status
+    assert result["stock_count"] == expected_count
+    assert len(mysql.calls) == 1
+    assert bool(clickhouse.calls) == bool(expected_count)
 
 
 def test_minute_query_supports_beijing_symbol_and_rejects_invalid_input():
@@ -416,12 +490,12 @@ def test_missing_market_data_keeps_fixed_book_visible():
 @pytest.mark.parametrize("quantity", [None, -1, 1.5, "NaN"])
 def test_invalid_snapshot_quantity_fails_instead_of_changing_the_book(quantity):
     with pytest.raises(ValueError, match="invalid"):
-        build_preopen_trade_book([{"stock_code": "000001.SZ", "target_qty": quantity}], [])
+        build_trade_book([{"stock_code": "000001.SZ", "target_qty": quantity}], [])
 
 
 def test_duplicate_stock_snapshot_fails_fast():
     with pytest.raises(ValueError, match="duplicate"):
-        build_preopen_trade_book(TARGETS + TARGETS[:1], POSITIONS)
+        build_trade_book(TARGETS + TARGETS[:1], POSITIONS)
 
 
 def test_endpoint_uses_shanghai_day_and_source_without_a_node_api():
@@ -494,7 +568,7 @@ def test_planning_dates_are_scoped_to_committed_plans_for_the_account():
 
 
 def test_stock_weights_include_both_sides_and_contributions_sum_to_total():
-    result = build_minute_trade_loss(build_preopen_trade_book(TARGETS, POSITIONS), MINUTES)
+    result = build_minute_trade_loss(build_trade_book(TARGETS, POSITIONS), MINUTES)
     stocks = {stock["stock_code"]: stock for stock in result["stock_series"]}
     assert sum(stock["weight"] for stock in stocks.values()) == pytest.approx(1)
     assert stocks["000001.SZ"]["weight"] == pytest.approx(1000 / 4500)
@@ -509,7 +583,7 @@ def test_stock_weights_include_both_sides_and_contributions_sum_to_total():
 
 def test_missing_stock_minute_preserves_other_weights_and_contributions():
     minutes = [row for row in MINUTES if not (row["order_book_id"] == "300002.XSHE" and "09:32" in row["ts"])]
-    result = build_minute_trade_loss(build_preopen_trade_book(TARGETS, POSITIONS), minutes)
+    result = build_minute_trade_loss(build_trade_book(TARGETS, POSITIONS), minutes)
     stocks = {stock["stock_code"]: stock for stock in result["stock_series"]}
     assert result["points"][1]["loss_bps"] is None
     assert stocks["300002.SZ"]["points"][1]["weighted_loss_bps"] is None
@@ -519,7 +593,7 @@ def test_missing_stock_minute_preserves_other_weights_and_contributions():
 
 def test_missing_open_keeps_individual_raw_bp_but_never_reweights_remaining_stocks():
     minutes = [row for row in MINUTES if row["order_book_id"] != "300002.XSHE"]
-    result = build_minute_trade_loss(build_preopen_trade_book(TARGETS, POSITIONS), minutes)
+    result = build_minute_trade_loss(build_trade_book(TARGETS, POSITIONS), minutes)
     assert all(stock["weight"] is None for stock in result["stock_series"])
     buy = result["stock_series"][0]
     assert buy["points"][0]["price_change_bps"] == 1000
@@ -531,7 +605,7 @@ def test_committed_empty_plan_sells_all_preauction_holdings():
         def query(self, sql, params):
             if "FROM live_target_plan" in sql:
                 return [{"request_id": "empty", "target_version": "v-empty", "updated_at": "09:24:00",
-                         "payload": json.dumps({"quantities": {}})}]
+                         "payload": json.dumps({"quantities": {}, "inputs": {"context": {"stage": "opening_auction"}}})}]
             return super().query(sql, params)
 
     result = query_report(EmptyPlanMySql(), FakeClickHouse(minutes=[]))

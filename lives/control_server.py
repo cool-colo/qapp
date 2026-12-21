@@ -31,10 +31,10 @@ from __future__ import annotations
 import json
 import threading
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import parse_qs
 from urllib.parse import urlsplit
 
@@ -45,6 +45,7 @@ from nautilus_trader.model.identifiers import InstrumentId
 from strategies.execution_reconciliation import is_reconciliation_fill
 from strategies.trading_control import SELL_ALL_REASON
 from strategies.trading_control import SELL_REASON
+from strategies.trading_control import TradingPause
 from strategies.replanning import ReplanningBusyError
 
 
@@ -95,8 +96,8 @@ class LiveControlServer:
     strategy_ref : Any
         The running strategy (its ``trading_controller`` and in-memory price dicts).
     control_writer : Any, optional
-        ``LiveControlWriter`` for persisting the pause flag + audit log. May be None
-        (MySQL unavailable); the server then degrades to in-memory state.
+        ``LiveControlWriter`` for persisting pause settings and writing the audit log.
+        With no writer, only the legacy in-memory pause controls are available.
     account_id, trader_id : str
         Identify this account for persistence and the 资金账号 column.
     config : ControlServerConfig, optional
@@ -118,6 +119,7 @@ class LiveControlServer:
         self._account_id = str(account_id)
         self._trader_id = str(trader_id)
         self._config = config or ControlServerConfig()
+        self._trading_pause_lock = threading.Lock()
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -896,15 +898,39 @@ class LiveControlServer:
 
     # ---- control actions -----------------------------------------------------
 
-    def _set_paused(self, paused: bool) -> dict:
-        self._strategy.trading_controller.set_paused(paused)
-        self._persist_paused(paused)
-        self._append_action(
-            "suspend" if paused else "resume",
-            {"trading_paused": paused},
-            "ok",
-        )
-        return {"ok": True, "trading_paused": paused}
+    @staticmethod
+    def _trading_pause_payload(pause: TradingPause, current_date: date) -> dict:
+        mode = pause.mode(current_date)
+        return {
+            "trading_paused": mode != "running",
+            "trading_pause_mode": mode,
+            "trading_pause_date": current_date.isoformat() if mode == "today" else None,
+        }
+
+    def _set_trading_pause(self, action: Literal["suspend_today", "suspend", "resume"]) -> dict:
+        with self._trading_pause_lock:
+            controller = self._strategy.trading_controller
+            current_date = self._strategy.control_clock_date()
+            current = controller.pause
+            if action == "suspend_today" and current.indefinite:
+                raise ValueError("trading is already paused indefinitely")
+            pause = TradingPause(
+                indefinite=action == "suspend",
+                pause_date=current_date if action == "suspend_today" else None,
+            )
+            require_persistence = pause.pause_date is not None or current.mode(current_date) == "today"
+            if require_persistence:
+                self._persist_trading_pause(pause)
+                controller.set_pause(pause)
+            else:
+                controller.set_pause(pause)
+                try:
+                    self._persist_trading_pause(pause)
+                except RuntimeError:
+                    pass
+            payload = self._trading_pause_payload(pause, current_date)
+            self._append_action(action, payload, "ok")
+            return {"ok": True, **payload}
 
     def _set_target_updates_paused(self, paused: bool) -> dict:
         self._strategy.trading_controller.set_target_updates_paused(paused)
@@ -953,7 +979,9 @@ class LiveControlServer:
                 recent = []
         return {
             **self._strategy.orchestration.planning_state(),
-            "trading_paused": bool(self._strategy.trading_controller.is_paused()),
+            **self._trading_pause_payload(
+                self._strategy.trading_controller.pause, self._strategy.control_clock_date(),
+            ),
             "target_updates_paused": bool(
                 self._strategy.trading_controller.is_target_updates_paused()
             ),
@@ -968,13 +996,15 @@ class LiveControlServer:
         self._append_action("auto_replan", {"enabled": enabled}, "ok")
         return {"ok": True, "auto_replan_enabled": enabled}
 
-    def _persist_paused(self, paused: bool) -> None:
+    def _persist_trading_pause(self, pause: TradingPause) -> None:
         if self._control_writer is None:
-            return
+            raise RuntimeError("persistent control writer is unavailable")
         try:
-            self._control_writer.set_trading_paused(self._account_id, self._trader_id, paused)
-        except Exception:
-            pass
+            self._control_writer.set_trading_pause(
+                self._account_id, self._trader_id, pause.indefinite, pause.pause_date,
+            )
+        except Exception as exc:
+            raise RuntimeError("could not persist trading pause") from exc
 
     def _persist_target_updates_paused(self, paused: bool) -> None:
         if self._control_writer is None:
@@ -1102,6 +1132,7 @@ class LiveControlServer:
                 path = self.path.split("?", 1)[0].rstrip("/") or "/"
                 try:
                     if path not in (
+                        "/control/suspend_today",
                         "/control/suspend",
                         "/control/resume",
                         "/control/pause_target_updates",
@@ -1130,10 +1161,12 @@ class LiveControlServer:
                             self._send(400, {"error": "enabled must be a boolean"})
                             return
                         self._send(200, server._set_auto_replan(body["enabled"]))
+                    elif path == "/control/suspend_today":
+                        self._send(200, server._set_trading_pause("suspend_today"))
                     elif path == "/control/suspend":
-                        self._send(200, server._set_paused(True))
+                        self._send(200, server._set_trading_pause("suspend"))
                     elif path == "/control/resume":
-                        self._send(200, server._set_paused(False))
+                        self._send(200, server._set_trading_pause("resume"))
                     elif path == "/control/pause_target_updates":
                         self._send(200, server._set_target_updates_paused(True))
                     elif path == "/control/resume_target_updates":

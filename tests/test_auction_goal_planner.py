@@ -5,6 +5,7 @@ from unittest.mock import Mock, patch
 from datetime import date
 
 from task_orchestration.models import Decision, RunState, TaskContext, Proposal
+from strategies.trading_control import TradingPause
 from trading_orchestration.components.planners.auction_goal_planner import AuctionGoalPlanner
 from trading_orchestration.components.executors.auction_preparation import AuctionExecutionPreparation
 from tests.test_opening_auction import replay_fixture, timestamp
@@ -186,9 +187,15 @@ class AuctionPlannerPreparationTest(TestCase):
         self.host._target_quantities = {A: 100}
         self.host.market_snapshots.publish({A: self.fields()[A]}, 'test')
         prepare = AuctionExecutionPreparation(self.host.orchestration)
-        self.host._trading_paused = True
+        self.host.set_auto_replan_enabled(True)
+        self.host.trading_controller.set_pause(TradingPause(pause_date=DAY))
         self.assertEqual(prepare.prepare(self.context()).reason, 'user_paused')
-        self.host._trading_paused = False
+        self.assertFalse(self.host.automatic_replanning_allowed())
+        self.host.clock.set_time(timestamp('2026-07-09 09:24:01'))
+        next_day = date(2026, 7, 9)
+        self.host._trading_dates = [DAY, next_day]
+        self.host._target_date = next_day
+        self.assertTrue(self.host.automatic_replanning_allowed())
         with patch.object(self.host, '_awaiting_pre_open_reconcile', return_value=True):
             self.assertEqual(prepare.prepare(self.context()).reason, 'awaiting_pre_open_reconciliation')
         self.assertFalse(prepare.ready)

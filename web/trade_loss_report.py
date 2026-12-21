@@ -1,4 +1,4 @@
-"""Minute execution-loss estimates for latest targets against preopen holdings."""
+"""Minute execution-loss estimates for archived planning requests."""
 
 from __future__ import annotations
 
@@ -25,9 +25,11 @@ def _quantity(value: Any, label: str) -> int:
     return int(quantity)
 
 
-def build_preopen_trade_book(
+def build_trade_book(
     targets: list[dict[str, Any]],
     positions: list[dict[str, Any]],
+    *,
+    position_qty_key: str = "preopen_qty",
 ) -> list[dict[str, Any]]:
     """Include exits absent from the target portfolio, with target quantity zero."""
     target_qty: dict[str, int] = {}
@@ -51,7 +53,7 @@ def build_preopen_trade_book(
             trades.append({
                 "stock_code": code,
                 "side": "BUY" if delta > 0 else "SELL",
-                "preopen_qty": held,
+                position_qty_key: held,
                 "target_qty": target,
                 "trade_qty": abs(delta),
             })
@@ -240,10 +242,13 @@ def load_target_plans(mysql: MySqlSource, *, account: str, trader: str, trading_
     plans = []
     for row in rows:
         payload = json.loads(row["payload"]) if isinstance(row["payload"], str) else row["payload"]
+        inputs = payload.get("inputs") or {}
         plans.append({
             "request_id": row["request_id"], "target_version": row["target_version"],
             "planning_time": str(row["updated_at"]),
             "targets": _plan_targets(payload["quantities"], row["target_version"]),
+            "stage": (inputs.get("context") or {}).get("stage"),
+            "actual_holdings": inputs.get("actual_holdings"),
         })
     return plans
 
@@ -271,7 +276,6 @@ def query_minute_trade_loss(
         selected = plans[0] if plans else None
     if request_id and selected is None:
         raise ValueError("selected target planning does not exist for this account and date")
-    targets = selected["targets"] if selected else []
     result: dict[str, Any] = {
         "trade_date": day,
         "status": "missing_preopen_target",
@@ -279,28 +283,42 @@ def query_minute_trade_loss(
         "trades": [],
         "points": [],
     }
-    result["target_plans"] = [{k: v for k, v in plan.items() if k != "targets"} for plan in plans]
+    result["target_plans"] = [
+        {key: plan[key] for key in ("request_id", "target_version", "planning_time")}
+        for plan in plans
+    ]
     result["selected_request_id"] = selected["request_id"] if selected else None
     result["planning_time"] = selected["planning_time"] if selected else None
     result["target_versions"] = [selected["target_version"]] if selected else []
-    result["position_snapshot_type"] = "before_auction"
+    result["position_snapshot_type"] = None
     if selected is None:
         return result
-    preopen_identity = f"{identity} AND {_PREOPEN_SNAPSHOT}"
-    positions = mysql.query(
-        f"SELECT stock_code, volume FROM live_position_snapshot WHERE {preopen_identity}",
-        params,
-    )
-    if not positions:
-        # An empty position table alone cannot distinguish a flat account from a
-        # missing snapshot. Confirm the empty portfolio using its preopen asset.
-        assets = mysql.query(
-            f"SELECT market_value FROM live_asset_snapshot WHERE {preopen_identity}", params,
+    if selected["stage"] == "opening_auction":
+        result["position_snapshot_type"] = "before_auction"
+        preopen_identity = f"{identity} AND {_PREOPEN_SNAPSHOT}"
+        positions = mysql.query(
+            f"SELECT stock_code, volume FROM live_position_snapshot WHERE {preopen_identity}",
+            params,
         )
-        if not assets or not _is_flat_asset(assets[0]):
-            result["status"] = "missing_preopen_positions"
+        if not positions:
+            assets = mysql.query(
+                f"SELECT market_value FROM live_asset_snapshot WHERE {preopen_identity}", params,
+            )
+            if not assets or not _is_flat_asset(assets[0]):
+                result["status"] = "missing_preopen_positions"
+                return result
+        trades = build_trade_book(selected["targets"], positions)
+    else:
+        result["position_snapshot_type"] = "planning_inputs"
+        holdings = selected["actual_holdings"]
+        if holdings is None:
+            result["status"] = "missing_planning_positions"
             return result
-    trades = build_preopen_trade_book(targets, positions)
+        positions = [
+            {"stock_code": instrument.rsplit(".", 1)[0], "volume": quantity}
+            for instrument, quantity in holdings.items()
+        ]
+        trades = build_trade_book(selected["targets"], positions, position_qty_key="planning_qty")
     minutes = clickhouse.query(minute_loss_query(
         [row["stock_code"] for row in trades], day, historical=historical,
     )) if trades else []
@@ -381,7 +399,7 @@ def query_auction_trade_loss(
         quantities = plan["quantities"]
         if isinstance(quantities, str):
             quantities = json.loads(quantities)
-        trades = build_preopen_trade_book(_plan_targets(quantities, plan["target_version"]), positions[day])
+        trades = build_trade_book(_plan_targets(quantities, plan["target_version"]), positions[day])
         if not trades:
             coverage["status"] = "no_trades"
             continue

@@ -1669,7 +1669,7 @@ def realtime_trade_loss(
     data: DataAccess = Depends(get_data),
     request_id: str | None = None,
 ) -> dict[str, Any]:
-    """Latest targets minus preopen holdings valued at each realtime minute close."""
+    """Value the selected plan's trades at each realtime minute close."""
     day = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
     return _trade_loss(data, source, account, trader, day, request_id, historical=False)
 
@@ -1784,6 +1784,17 @@ def control_state(
         return client.get("/control/state")
     except RuntimeError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@app.post("/api/control/suspend_today")
+def control_suspend_today(
+    account: str,
+    trader: str,
+    pin: str | None = None,
+    data: DataAccess = Depends(get_data),
+) -> dict[str, Any]:
+    _require_pin(pin)
+    return _control_post(data, account, trader, "/control/suspend_today")
 
 
 @app.post("/api/control/suspend")
