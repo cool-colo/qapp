@@ -314,9 +314,9 @@ class BacktestPlanningEventTest(unittest.TestCase):
             min_listed_days=0,
         )
         signals = {
-            signal_date: [PredictionSignal(signal_date, "000001.SZ", 0.9, 1, 0.02)],
+            signal_date: [PredictionSignal(signal_date, "000001.SZ", 0.9, 1)],
             first_trade_date: [
-                PredictionSignal(first_trade_date, "000001.SZ", 0.8, 1, 0.01),
+                PredictionSignal(first_trade_date, "000001.SZ", 0.8, 1),
             ],
         }
         bundle = PredictionDataBundle(

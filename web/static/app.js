@@ -985,8 +985,6 @@ async function loadSnapshot() {
     renderTable("#snap-signals", sig.signals || [], {
       columns: SNAP_SIGNAL_COLS, headers: SNAP_SIGNAL_HEADERS,
       intCols: new Set(["rank"]),
-      rateCols: new Set(["pred_return_live"]),
-      signCols: new Set(["pred_return_live"]),
       linkStock: true, stockInfoDate: date,
     });
   } catch (e) { $("#snap-signals").innerHTML = '<div class="empty">获取失败</div>'; }
@@ -4380,17 +4378,17 @@ $("#rt-auto").addEventListener("change", (e) => {
 // the views reflect exactly what this node is trading on. Data-driven so new
 // node-side fields render without frontend changes (extendable by design).
 // ---------------------------------------------------------------------------
-const SI_SIGNAL_COLS = ["rank", "stock_code", "name", "score", "pred_return_live", "day_change", "day_change_open", "held"];
+const SI_SIGNAL_COLS = ["rank", "stock_code", "name", "score", "day_change", "day_change_open", "held"];
 const SI_SIGNAL_HEADERS = {
   rank: "排名", stock_code: "证券代码", name: "证券名称",
-  score: "评分", pred_return_live: "预测收益", day_change: "当日涨幅",
+  score: "评分", day_change: "当日涨幅",
   day_change_open: "当日涨幅(开)", held: "已持仓",
 };
 // 按日快照 → 信号: historical warehouse cross-section (no live-runtime 当日涨幅/已持仓 columns).
-const SNAP_SIGNAL_COLS = ["rank", "stock_code", "stock_name", "score", "pred_return_live"];
+const SNAP_SIGNAL_COLS = ["rank", "stock_code", "stock_name", "score"];
 const SNAP_SIGNAL_HEADERS = {
   rank: "排名", stock_code: "证券代码", stock_name: "证券名称",
-  score: "评分", pred_return_live: "预测收益",
+  score: "评分",
 };
 const SI_INFO_LABELS = {
   risk_model_id: "风险模型 ID", alpha_model_id: "Alpha 模型 ID",
@@ -4535,8 +4533,8 @@ async function loadStratInfo() {
     renderTable("#si-signals", sig.signals || [], {
       columns: SI_SIGNAL_COLS, headers: SI_SIGNAL_HEADERS,
       intCols: new Set(["rank"]),
-      rateCols: new Set(["pred_return_live", "day_change", "day_change_open"]),
-      signCols: new Set(["pred_return_live", "day_change", "day_change_open"]),
+      rateCols: new Set(["day_change", "day_change_open"]),
+      signCols: new Set(["day_change", "day_change_open"]),
       linkStock: true,
       rowClass: (row) => (row.held ? "held-row" : ""),
       cellFn: (c, v) => (c === "held" ? `<td>${v ? "✓" : ""}</td>` : undefined),

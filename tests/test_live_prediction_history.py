@@ -95,6 +95,7 @@ def test_prediction_sql_qualifies_database_and_table() -> None:
     )
 
     assert "FROM `quant_models`.`daily_model_predictions`" in sql
+    assert "pred_return_live" not in sql
 
 
 def test_prediction_sql_rejects_database_qualified_table_with_database() -> None:
@@ -117,7 +118,7 @@ def test_live_loader_carries_daily_history_and_derives_latest_close() -> None:
     trading_date = date(2026, 7, 8)
     bundle = PredictionDataBundle(
         signals_by_date={
-            signal_date: [PredictionSignal(signal_date, "000001.SZ", 0.9, 1, 0.02)],
+            signal_date: [PredictionSignal(signal_date, "000001.SZ", 0.9, 1)],
         },
         prediction_ranks_by_date={signal_date: {"000001.SZ": 1}},
         universe=["000001.SZ"],

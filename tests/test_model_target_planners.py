@@ -143,8 +143,6 @@ class ModelTargetPlannerTest(unittest.TestCase):
         self.assertEqual(captured["payload"]["trade_date"], "2026-07-02")
         # Investable total (net of buffer) is sent so the service sizes share counts.
         self.assertAlmostEqual(captured["payload"]["total_asset"], 950_000.0)
-        # Candidates come from signals only; expected_return is the model's
-        # pred_return_live (not a fabricated constant).
         self.assertEqual(
             captured["payload"]["candidates"],
             [

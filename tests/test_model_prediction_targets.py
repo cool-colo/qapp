@@ -614,7 +614,7 @@ class BuildCandidatesTest(unittest.TestCase):
         strategy.signal_events = []
         return strategy, str(instrument_id), signal_date
 
-    def test_candidate_carries_expected_return(self) -> None:
+    def test_candidate_uses_score_as_expected_return(self) -> None:
         strategy, instrument_id, signal_date = self._make_stub(
             signals=[
                 {
@@ -622,7 +622,6 @@ class BuildCandidatesTest(unittest.TestCase):
                     "stock_code": "000001.SZ",
                     "score": 0.9,
                     "rank": 1,
-                    "pred_return_live": 0.042,
                 },
             ],
             today_open={"000001.SZ.QMT": 10.1},
@@ -633,7 +632,7 @@ class BuildCandidatesTest(unittest.TestCase):
 
         self.assertEqual(len(candidates), 1)
         self.assertEqual(candidates[0].instrument_id, instrument_id)
-        self.assertEqual(candidates[0].expected_return, 0.042)
+        self.assertEqual(candidates[0].expected_return, 0.9)
         self.assertEqual(candidates[0].score, 0.9)
         self.assertEqual(open_prices[instrument_id], 10.1)
         self.assertEqual(strategy.signal_events[0].signal_name, "model_prediction_score")

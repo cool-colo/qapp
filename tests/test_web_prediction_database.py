@@ -46,6 +46,7 @@ def test_snapshot_signals_sql_uses_prediction_database() -> None:
     )
 
     assert "FROM `quant_models`.`daily_predictions`" in sql
+    assert "pred_return_live" not in sql
 
 
 def test_signal_quality_sql_uses_prediction_database() -> None:

@@ -27,7 +27,7 @@ from web.db import quote_qualified_table, quote_literal
 SIGNAL_SERIES_COLUMNS = ["date", "rank", "score", "signal_date"]
 
 # Per-row column order returned by build_snapshot_signals_sql.
-SNAPSHOT_SIGNALS_COLUMNS = ["rank", "stock_code", "score", "pred_return_live"]
+SNAPSHOT_SIGNALS_COLUMNS = ["rank", "stock_code", "score"]
 
 RELATION_EXPLICIT = "explicit"
 RELATION_TARGET = "target"
@@ -95,7 +95,7 @@ def build_snapshot_signals_sql(database: str | None, table: str, date: str) -> s
     """Build the ranked signal cross-section for a single ``pred_date`` (ClickHouse).
 
     Returns every stock's ``rank`` (by score within that day), factor-form ``stock_code``,
-    ``score`` and ``pred_return_live`` for the given date, ordered by rank. This is the
+    and ``score`` for the given date, ordered by rank. This is the
     historical warehouse view behind 按日快照 → 信号 (not the live node's in-memory signals).
 
     ``database``/``table`` are untrusted (from a live node) and quoted via
@@ -106,8 +106,7 @@ def build_snapshot_signals_sql(database: str | None, table: str, date: str) -> s
 SELECT
     row_number() OVER (ORDER BY score DESC, stock_code ASC) AS rank,
     concat(substring(stock_code, 3), '.', substring(stock_code, 1, 2)) AS stock_code,
-    score,
-    pred_return_live
+    score
 FROM {tbl}
 WHERE pred_date = toDate({quote_literal(date)})
 ORDER BY rank

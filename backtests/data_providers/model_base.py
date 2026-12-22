@@ -31,7 +31,6 @@ class PredictionSignal:
     stock_code: str
     score: float
     rank: int
-    pred_return_live: float | None = None
 
 
 @dataclass(frozen=True)
@@ -57,7 +56,6 @@ class PredictionDataBundle:
                         "stock_code": signal.stock_code,
                         "score": signal.score,
                         "rank": signal.rank,
-                        "pred_return_live": signal.pred_return_live,
                     },
                 )
         return pd.DataFrame(rows)

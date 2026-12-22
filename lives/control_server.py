@@ -743,7 +743,6 @@ class LiveControlServer:
                         "stock_code": stock_code,
                         "name": (None if iid_text is None else self._instrument_name(iid_text)),
                         "score": _float_or_none(signal.get("score")),
-                        "pred_return_live": _float_or_none(signal.get("pred_return_live")),
                         "day_change": (None if iid_text is None else self._day_change(iid_text)),
                         "day_change_open": (None if iid_text is None else self._day_change_open(iid_text)),
                         "held": stock_code.upper() in held_codes,

@@ -135,10 +135,9 @@ def replay_fixture(*, persister=None, final_results=True, continuous=False,
                    for i in instruments.values()},
         instrument_stock_codes={str(i.id): code for code, i in instruments.items()},
         signals_by_date={day: [
-            {"date": day, "stock_code": "000001.SZ", "score": .1, "rank": 2, "pred_return_live": .1},
-            {"date": day, "stock_code": "000002.SZ", "score": .2, "rank": 1, "pred_return_live": .2},
-        ] + ([{"date": day, "stock_code": "000003.SZ", "score": .05, "rank": 3,
-                "pred_return_live": .05}] if second_day_rotate else [])
+            {"date": day, "stock_code": "000001.SZ", "score": .1, "rank": 2},
+            {"date": day, "stock_code": "000002.SZ", "score": .2, "rank": 1},
+        ] + ([{"date": day, "stock_code": "000003.SZ", "score": .05, "rank": 3}] if second_day_rotate else [])
             for day in (["2026-07-07", "2026-07-08"] if two_days else ["2026-07-07"])},
         prediction_ranks_by_date={day: {"000001.SZ": 2, "000002.SZ": 1,
                                       **({"000003.SZ": 3} if second_day_rotate else {})}
@@ -760,7 +759,7 @@ class OpeningAuctionTest(unittest.TestCase):
                                    minimum_commission=5, stamp_duty_rate=.0005)
             bundle = SimpleNamespace(instrument_names={},
                 signals_by_date={date(2026, 7, 7): [SimpleNamespace(signal_date=date(2026, 7, 7),
-                    stock_code=code, score=.1, rank=rank, pred_return_live=.1)
+                    stock_code=code, score=.1, rank=rank)
                     for code, rank in [("000001.SZ", 2), ("000002.SZ", 1)]]},
                 prediction_ranks_by_date={date(2026, 7, 7): {"000001.SZ": 2, "000002.SZ": 1}},
                 trading_dates=[date(2026, 7, 7), date(2026, 7, 8)],

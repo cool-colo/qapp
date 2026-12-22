@@ -500,7 +500,6 @@ def signal_config(bundle: PredictionDataBundle, loaded_stock_codes: set[str]) ->
                     "stock_code": signal.stock_code,
                     "score": signal.score,
                     "rank": signal.rank,
-                    "pred_return_live": signal.pred_return_live,
                 },
             )
         if rows:

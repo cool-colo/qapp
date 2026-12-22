@@ -84,7 +84,7 @@ class ModelTargetCandidate:
     stock_code: str
     score: float
     open_price: float | None = None  # sizing reference; provenance is recorded on the plan
-    expected_return: float | None = None  # daily_model_predictions.pred_return_live
+    expected_return: float | None = None
     rank: int | None = None  # original prediction rank (score-desc, 1-based)
     can_buy: bool = True
     can_sell: bool = True

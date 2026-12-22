@@ -124,9 +124,6 @@ class RiskManagerModelTargetPlanner(ModelTargetPlanner):
 
     @staticmethod
     def _candidate_payload(candidate: ModelTargetCandidate) -> dict[str, Any]:
-        # Candidates are built with a guaranteed open price and pred_return_live
-        # (see TargetModelPredictionsStrategy._build_candidates), so both are sent
-        # unconditionally here.
         payload: dict[str, Any] = {
             "stock_code": candidate.stock_code,
             "score": candidate.score,

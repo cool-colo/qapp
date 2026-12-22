@@ -314,7 +314,7 @@ class TickReplayTimeRangeTest(unittest.TestCase):
 
     def bundle(self):
         return PredictionDataBundle(
-            signals_by_date={date(2026, 7, 7): [PredictionSignal(date(2026, 7, 7), code, .1, rank, .1)
+            signals_by_date={date(2026, 7, 7): [PredictionSignal(date(2026, 7, 7), code, .1, rank)
                                                for rank, code in enumerate(CODES, 1)]},
             prediction_ranks_by_date={date(2026, 7, 7): {code: rank for rank, code in enumerate(CODES, 1)}},
             universe=list(CODES), trading_dates=[date(2026, 7, 7), DAY],

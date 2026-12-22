@@ -1081,7 +1081,7 @@ class TargetModelPredictionsStrategy(OrchestratedStrategyMixin, TargetQuantitySt
         current holdings). Entry-ineligible signals (name prefixes, ST, suspension,
         minimum listed days, missing sizing price) are filtered out and recorded as
         ``entry_filtered`` signal events; the survivors carry their score, sizing open
-        price, and ``expected_return`` (the model's ``pred_return_live``).
+        price, and their score as ``expected_return``.
         """
         signals = self._signals_by_date.get(signal_date, []) if signal_date else []
         candidates: list[ModelTargetCandidate] = []
@@ -1129,13 +1129,14 @@ class TargetModelPredictionsStrategy(OrchestratedStrategyMixin, TargetQuantitySt
                                                           planning_context=planning_context)
             open_prices[instrument_id] = price
             entry_rank += 1
+            score = float(signal["score"])
             candidates.append(
                 ModelTargetCandidate(
                     instrument_id=instrument_id,
                     stock_code=normalize_stock_code(stock_code),
-                    score=float(signal["score"]),
+                    score=score,
                     open_price=price,
-                    expected_return=float(signal["pred_return_live"]),
+                    expected_return=score,
                     rank=int(signal["rank"]),
                     can_buy=can_buy,
                     can_sell=can_sell,
@@ -1146,7 +1147,7 @@ class TargetModelPredictionsStrategy(OrchestratedStrategyMixin, TargetQuantitySt
                 instrument_id=instrument_id,
                 stock_code=stock_code,
                 signal_name="model_prediction_score",
-                score=signal["score"],
+                score=score,
                 rank=entry_rank,
                 side="buy",
                 selected=True,
