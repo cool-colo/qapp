@@ -25,7 +25,7 @@
           <button class="nav-item nav-sub" data-tab="realtime" data-sub="positions">持仓</button>
           <button class="nav-item nav-sub" data-tab="realtime" data-sub="asset">资产</button>
           <button class="nav-item nav-sub" data-tab="realtime" data-sub="trades">交易</button>
-          <button class="nav-item nav-sub" data-tab="realtime" data-sub="pending">待交易估算</button>
+          <button class="nav-item nav-sub" data-tab="realtime" data-sub="pending">交易估算</button>
         </div>
         <div class="nav-group" data-group="stratinfo">
           <button class="nav-item nav-parent" data-tab="stratinfo">策略信息</button>
@@ -429,10 +429,7 @@
           <div id="rt-pending-projection"></div>
           <div class="pending-section-title">盘中交易损失（bp）</div>
           <div id="rt-loss-view"></div>
-          <div id="rt-pending-stocks" hidden>
-            <div class="pending-section-title">待交易股票</div>
-            <div id="rt-pending-table" class="table-wrap trade-slippage-table"></div>
-          </div>
+          <div id="rt-loss-tables"></div>
         </div>
       </section>
 
@@ -693,7 +690,7 @@
   <template id="minute-loss-template">
     <label>规划目标 <select data-loss-id="loss-plan"><option value="">最新规划</option></select></label>
     <span data-loss-id="loss-plan-time" class="trade-summary-meta"></span>
-    <div class="pending-loss-note">计划交易量＝所选规划目标－基准持仓。集合竞价规划采用竞价前持仓，其余规划采用规划时实际持仓。<br />损失 bp＝该部分按分钟收盘价执行的损失 ÷ 该部分买卖开盘总额 × 10000 ÷ 2。正值表示比开盘执行更差。悬浮曲线可查看金额和分母。</div>
+    <div class="pending-loss-note">计划交易量＝所选规划目标－基准持仓。集合竞价规划采用竞价前持仓，其余规划采用规划时实际持仓。<br />损失 BP＝该部分按分钟收盘价执行的损失 ÷（该部分买卖开盘总额 ÷ 2）× 10000。正值表示比开盘执行更差。悬浮曲线可查看金额和分母。</div>
     <div class="pending-loss-note">已成交延后和待交易按该分钟的成交量和剩余量计算。竞价规划另显示按竞价结果固定的四组数量。上述曲线仅覆盖所选规划的生效时段。</div>
     <div data-loss-id="trade-loss-meta" class="trade-summary-meta"></div>
     <div class="subbar trade-loss-controls">
@@ -707,7 +704,7 @@
         <span class="hint">权重＝单股开盘交易金额 / 全部计划买卖开盘总额，选择展示股票不会改变权重。</span>
       </div>
     </div>
-    <div class="pending-loss-note">价格变动 bp＝（分钟收盘价 / 开盘价－1）×10000；加权贡献＝价格变动 bp×权重÷2，卖出取反。各股加权贡献之和等于计划交易损失 bp。</div>
+    <div class="pending-loss-note">价格变动 BP＝（分钟收盘价 / 开盘价－1）×10000；加权贡献＝价格变动 BP×权重×2，卖出取反。各股加权贡献之和等于计划交易损失 BP。</div>
     <div data-loss-id="trade-loss-chart" class="chart"></div>
   </template>
   <script src="/app.js"></script>

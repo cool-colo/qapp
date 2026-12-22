@@ -27,7 +27,7 @@ A local, read-only dashboard for the live trading data this repo persists:
   is `(last price - previous close) × remaining shares + actual sell proceeds -
   previous close × sold shares`, before fees. Synthetic reconciliation fills are
   excluded from the sold leg. 持仓盈亏 instead compares the remaining shares with
-  their cost price. The **待交易估算** sub-page lists
+  their cost price. The **交易估算** sub-page summarizes
   only unfinished target quantities and compares executing them at the latest price
   versus today's open, including side-aware loss amount and open/current-notional
   loss rates. It requests only those stock codes from the node's generic
@@ -42,7 +42,7 @@ A local, read-only dashboard for the live trading data this repo persists:
   quantities stay fixed for each planning request even after fills. Each minute's
   `close` from `ricequant_stock_minute_realtime`
   is compared with the opening bar's `open`. Planned loss bp divides by the fixed
-  gross opening buy-plus-sell notional and multiplies by 5,000. The latest whole observation is selected per minute; missing
+  half the gross opening buy-plus-sell notional and multiplies by 10,000. The latest whole observation is selected per minute; missing
   prices leave gaps rather than changing the book or denominator. Missing holding
   baselines are shown explicitly. An empty auction position snapshot requires a
   zero-market-value preopen asset snapshot. The curve loads independently of the
@@ -54,14 +54,25 @@ A local, read-only dashboard for the live trading data this repo persists:
   The realtime and daily snapshot charts also show **已成交延后损失** (reprice the quantity filled
   through each minute at that minute's close) and **待交易损失** (price the
   quantity still needed to reach the target at that minute's close). Both compare
-  against the day's open and use their own gross opening notional. Opening-auction
+  against the day's open using half of their respective gross opening notionals. Opening-auction
   plans also show four fixed-quantity curves for submitted, not submitted, filled,
   and remaining quantities. The tooltip shows the hovered series, its loss and
   denominator. Only minutes from the selected plan's commit until the next
   commit contribute to the execution curves. Actual trades for the plan's stocks are
   merged from realtime and broker records by trade ID, excluding reconciliation
   events. The daily snapshot uses historical minute bars for the selected date.
+  Its planned loss curve adds the next trading session's open using the same
+  planned quantities and opening denominator. It shows the change from the
+  selected day's 15:00 loss when both points have complete prices. Execution
+  curves use fills through the selected day's close, limited to the selected
+  plan's active window. Auction curves retain their fixed quantities. Each
+  opening point requires prices for the stocks in that curve.
   Both charts display amounts rounded to yuan and losses rounded to whole bp.
+  In **交易估算**, clicking a curve jumps to its stock table. Tables show the
+  latest minute for the selected plan's corresponding curve, with totals for
+  opening execution, execution at the minute close, loss amount, and loss bp.
+  The top summary uses live ticks and half of the respective gross opening or
+  current notional for its two loss bp values.
 - **按日快照** — asset / positions / target portfolio / orders / trades for a chosen
   date + phase. Hovering or clicking a stock code opens a menu for **个股 K 线**,
   **实时分钟 K 线**, and **信号 R 线**. The same menu supports keyboard access.
@@ -88,10 +99,11 @@ A local, read-only dashboard for the live trading data this repo persists:
 - **离线报表 → 集合竞价计划交易损失** — select an account and inclusive date
   range to compare historical planned execution loss by Shanghai session minute.
   Each day uses its latest committed plan with planning context `opening_auction`
-  and the `before_auction` position snapshot. The two curves pool loss over gross
-  opening notional and average daily loss bp with equal weight, respectively.
-  Both use the same complete days at each minute. Hover to see the sample count
-  and opening notional, or expand the daily coverage table to see exclusions.
+  and the `before_auction` position snapshot. The seven loss curves match the
+  daily snapshot and include a pooled next-trading-session open. Each curve
+  divides pooled loss by half its own pooled gross opening notional, using the
+  valid days for that curve and time. Hover to see each curve's sample count
+  and denominator, or expand the daily coverage table for planned-trade coverage.
 - **随时间** — time series: pick one or more metrics from a checkbox list (asset
   columns or return-report columns) and a date range; x = date, one line per selected
   column. Rate columns move to a right-hand % axis when mixed with magnitude columns,

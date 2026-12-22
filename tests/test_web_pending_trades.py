@@ -88,6 +88,10 @@ class PendingTradeProjectionTest(unittest.TestCase):
         self.assertEqual(result["total"]["loss_amount"], 300.0)
         self.assertAlmostEqual(result["total"]["loss_rate_open"], 300 / 3000)
         self.assertAlmostEqual(result["total"]["loss_rate_current"], 300 / 2900)
+        self.assertEqual(result["total"]["open_bps_denominator"], 1500)
+        self.assertEqual(result["total"]["current_bps_denominator"], 1450)
+        self.assertEqual(result["total"]["loss_bps_open"], 2000)
+        self.assertAlmostEqual(result["total"]["loss_bps_current"], 300 / 1450 * 10000)
         self.assertEqual(result["total"]["open_net_cash"], -1000.0)
         self.assertEqual(result["total"]["current_net_cash"], -700.0)
 

@@ -1590,12 +1590,18 @@ def build_pending_trade_projection(
             (Decimal(str(row["loss_amount"])) for row in priced_rows),
             Decimal(0),
         )
+        open_denominator = trade_loss_report.loss_bps_denominator(open_amount)
+        current_denominator = trade_loss_report.loss_bps_denominator(current_amount)
         return {
             "stock_count": len(rows),
             "priced_count": len(priced_rows),
             "open_amount": float(open_amount),
             "current_amount": float(current_amount),
             "loss_amount": float(loss_amount),
+            "open_bps_denominator": float(open_denominator),
+            "current_bps_denominator": float(current_denominator),
+            "loss_bps_open": float(loss_amount / open_denominator * 10_000) if open_denominator else None,
+            "loss_bps_current": float(loss_amount / current_denominator * 10_000) if current_denominator else None,
             "loss_rate_open": float(loss_amount / open_amount) if open_amount else None,
             "loss_rate_current": (
                 float(loss_amount / current_amount) if current_amount else None
@@ -1727,6 +1733,7 @@ def _trade_loss(
             trading_date=day,
             historical=historical,
             include_execution=True,
+            include_latest_tables=not historical,
         )
         payload["trades"] = data.attach_names(payload["trades"])
         return payload

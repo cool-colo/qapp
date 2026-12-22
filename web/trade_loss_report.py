@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections import defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
@@ -16,7 +17,6 @@ from web.opening_auction_report import AUCTION_START, CONTINUOUS_START, OPEN, SH
 
 
 _PREOPEN_SNAPSHOT = "status = 'ok' AND snapshot_type = 'before_auction'"
-_LOSS_BPS_FACTOR = 5_000
 
 
 @dataclass(frozen=True)
@@ -140,6 +140,40 @@ def _price(value: Any) -> Decimal | None:
     except InvalidOperation:
         return None
     return price if price.is_finite() and price > 0 else None
+
+
+def _load_next_open(
+    clickhouse: ClickHouseClient, stock_codes: list[str], day: str,
+) -> tuple[str, dict[str, Decimal]] | None:
+    calendar = clickhouse.query(f"""
+        SELECT toString(cal_date) AS trade_date
+        FROM dwd_trade_calendar
+        WHERE exchange = 'SSE' AND is_open = 1 AND cal_date > toDate({quote_literal(day)})
+        ORDER BY cal_date
+        LIMIT 1
+    """)
+    if not calendar:
+        return None
+    return _load_opening_prices(clickhouse, stock_codes, calendar[0]["trade_date"])
+
+
+def _load_opening_prices(
+    clickhouse: ClickHouseClient, stock_codes: list[str], trading_date: str,
+) -> tuple[str, dict[str, Decimal]]:
+    next_day = date.fromisoformat(trading_date).isoformat()
+    symbols = ", ".join(quote_literal(ricequant_order_book_id(code)) for code in stock_codes)
+    rows = clickhouse.query(f"""
+        SELECT order_book_id, open
+        FROM ricequant_stock_minute
+        WHERE trading_date = toDate32({quote_literal(next_day)})
+          AND order_book_id IN ({symbols})
+          AND datetime BETWEEN toDateTime64('{next_day} 09:30:00', 3, 'Asia/Shanghai')
+                           AND toDateTime64('{next_day} 09:31:00', 3, 'Asia/Shanghai')
+        ORDER BY datetime, order_book_id
+        LIMIT 1 BY order_book_id
+    """)
+    prices = {str(row["order_book_id"]): price for row in rows if (price := _price(row["open"])) is not None}
+    return f"{next_day} 09:30:00.000", prices
 
 
 def _load_plan_execution(
@@ -350,13 +384,13 @@ def _load_auction_legs(
 
 
 def _leg_values(
-    quantities: dict[str, int],
+    quantities: Iterable[tuple[str, int]],
     changes: dict[str, Decimal | None],
     openings: dict[str, Decimal],
 ) -> tuple[Decimal | None, Decimal | None]:
     amount: Decimal | None = Decimal(0)
     notional: Decimal | None = Decimal(0)
-    for symbol, qty in quantities.items():
+    for symbol, qty in quantities:
         if not qty:
             continue
         change, opening = changes.get(symbol), openings.get(symbol)
@@ -365,11 +399,66 @@ def _leg_values(
     return amount, notional
 
 
+def loss_bps_denominator(gross: Decimal | None) -> Decimal | None:
+    return gross / 2 if gross is not None else None
+
+
 def _loss_fields(name: str, amount: Decimal | None, opening: Decimal | None) -> dict[str, float | None]:
+    denominator = loss_bps_denominator(opening)
     return {
         f"{name}_amount": float(amount) if amount is not None else None,
         f"{name}_open_amount": float(opening) if opening is not None else None,
-        f"{name}_bps": float(amount / opening * _LOSS_BPS_FACTOR) if amount is not None and opening else None,
+        f"{name}_bps_denominator": float(denominator) if denominator is not None else None,
+        f"{name}_bps": float(amount / denominator * 10_000) if amount is not None and denominator else None,
+    }
+
+
+def _latest_trade_table(
+    point: dict[str, Any],
+    quantities: Iterable[tuple[str, int]],
+    symbols: dict[str, dict[str, Any]],
+    bars: dict[str, dict[str, dict[str, Any]]],
+    openings: dict[str, Decimal],
+    *,
+    incomplete: bool = False,
+    pending: bool = False,
+) -> dict[str, Any]:
+    rows = []
+    open_total = current_total = loss = None
+    if not incomplete:
+        open_total = current_total = loss = Decimal(0)
+        for symbol, qty in quantities:
+            if not qty:
+                continue
+            trade = symbols[symbol]
+            bar = bars[symbol].get(point["ts"])
+            opening = openings.get(symbol)
+            current = _price(bar["close"]) if bar else None
+            open_amount = opening * abs(qty) if opening is not None else None
+            current_amount = current * abs(qty) if current is not None else None
+            amount = (current - opening) * qty if current is not None and opening is not None else None
+            row = {
+                "stock_code": trade["stock_code"], "side": "BUY" if qty > 0 else "SELL",
+                "trade_qty": abs(qty), "open_price": float(opening) if opening is not None else None,
+                "current_price": float(current) if current is not None else None,
+                "current_amount": float(current_amount) if current_amount is not None else None,
+                "loss_amount": float(amount) if amount is not None else None,
+                "open_amount": float(open_amount) if open_amount is not None else None,
+            }
+            if pending:
+                row["target_qty"] = trade["target_qty"]
+                row["current_qty"] = trade["target_qty"] - qty
+            rows.append(row)
+            open_total = open_total + open_amount if open_total is not None and open_amount is not None else None
+            current_total = current_total + current_amount if current_total is not None and current_amount is not None else None
+            loss = loss + amount if loss is not None and amount is not None else None
+    return {
+        "ts": point["ts"], "rows": rows, "incomplete": incomplete,
+        "summary": {
+            "open_amount": float(open_total) if open_total is not None else None,
+            "current_amount": float(current_total) if current_total is not None else None,
+            **_loss_fields("loss", loss, open_total),
+        },
     }
 
 
@@ -380,35 +469,63 @@ def _add_execution_points(
     opening_prices: dict[str, Decimal],
     execution: PlanExecution,
     auction: AuctionLegs | None,
+    latest_tables: dict[str, Any] | None,
+    *,
+    next_open_prices: dict[str, Decimal] | None = None,
 ) -> None:
     signed_plan = _signed_plan(symbols)
     filled_qty: dict[str, int] = defaultdict(int)
+    fills_by_side: dict[tuple[str, bool], int] = defaultdict(int)
     actual_loss: Decimal | None = Decimal(0)
     filled_notional: Decimal | None = Decimal(0)
     fills = iter(execution.fills)
     fill = next(fills, None)
+    minute_points = points[:-1] if next_open_prices is not None else points
+    latest = next((point for point in reversed(minute_points)
+                   if execution.end is None or datetime.fromisoformat(point["ts"]) < execution.end), None)
     for point in points:
-        timestamp = datetime.fromisoformat(point["ts"])
+        is_next_open = next_open_prices is not None and point.get("kind") == "next_open"
+        if is_next_open:
+            if not minute_points:
+                continue
+            trading_day = datetime.fromisoformat(minute_points[-1]["ts"]).date()
+            timestamp = datetime.combine(trading_day, time(15))
+        else:
+            timestamp = datetime.fromisoformat(point["ts"])
         if timestamp < execution.start:
             continue
-        if execution.end is not None and timestamp >= execution.end:
-            break
+        if not is_next_open and execution.end is not None and timestamp >= execution.end:
+            continue
         changes = {}
         for symbol, opening in opening_prices.items():
-            bar = bars[symbol].get(point["ts"])
-            close = _price(bar["close"]) if bar is not None else None
-            changes[symbol] = close - opening if close is not None else None
+            if is_next_open:
+                price = next_open_prices.get(symbol)
+            else:
+                bar = bars[symbol].get(point["ts"])
+                price = _price(bar["close"]) if bar is not None else None
+            changes[symbol] = price - opening if price is not None else None
         if auction is not None:
             point["auction"] = {}
             for field, quantities in auction.quantities.items():
                 incomplete = auction.incomplete_orders if field in ("submitted", "not_submitted") else auction.incomplete_fills
-                amount, notional = (None, None) if incomplete else _leg_values(quantities, changes, opening_prices)
+                amount, notional = (None, None) if incomplete else _leg_values(quantities.items(), changes, opening_prices)
                 point["auction"].update(_loss_fields(field, amount, notional))
+                if latest_tables is not None and point is latest:
+                    latest_tables[field] = _latest_trade_table(
+                        point, quantities.items(), symbols, bars, opening_prices, incomplete=incomplete,
+                    )
         if execution.incomplete_from is not None and timestamp >= execution.incomplete_from:
+            if latest_tables is not None and point is latest:
+                for field in ("delayed_loss", "pending_loss"):
+                    latest_tables[field] = _latest_trade_table(
+                        point, (), symbols, bars, opening_prices, incomplete=True,
+                    )
             continue
-        while fill is not None and fill.trade_time <= timestamp:
+        while (fill is not None and fill.trade_time <= timestamp
+               and (execution.end is None or fill.trade_time < execution.end)):
             symbol = ricequant_order_book_id(fill.stock_code)
             filled_qty[symbol] += fill.signed_qty
+            fills_by_side[symbol, fill.signed_qty > 0] += fill.signed_qty
             opening = opening_prices.get(symbol)
             filled_notional = (
                 filled_notional + opening * abs(fill.signed_qty)
@@ -420,16 +537,22 @@ def _add_execution_points(
                 actual_loss = None
             fill = next(fills, None)
 
-        delayed_loss, _ = _leg_values(filled_qty, changes, opening_prices)
+        executed = [(symbol, qty) for (symbol, _), qty in fills_by_side.items()]
+        delayed_loss, delayed_notional = _leg_values(executed, changes, opening_prices)
         pending = {symbol: qty - filled_qty.get(symbol, 0) for symbol, qty in signed_plan.items()}
-        pending_loss, pending_notional = _leg_values(pending, changes, opening_prices)
+        pending_loss, pending_notional = _leg_values(pending.items(), changes, opening_prices)
         delay_cost = delayed_loss - actual_loss if delayed_loss is not None and actual_loss is not None else None
         point["execution"] = {
-            **_loss_fields("delayed_loss", delayed_loss, filled_notional),
+            **_loss_fields("delayed_loss", delayed_loss, delayed_notional),
             **_loss_fields("pending_loss", pending_loss, pending_notional),
             **_loss_fields("actual_loss", actual_loss, filled_notional),
-            **_loss_fields("delay_cost", delay_cost, filled_notional),
+            **_loss_fields("delay_cost", delay_cost, delayed_notional),
         }
+        if latest_tables is not None and point is latest:
+            latest_tables["delayed_loss"] = _latest_trade_table(point, executed, symbols, bars, opening_prices)
+            latest_tables["pending_loss"] = _latest_trade_table(
+                point, pending.items(), symbols, bars, opening_prices, pending=True,
+            )
 
 
 def build_minute_trade_loss(
@@ -439,9 +562,10 @@ def build_minute_trade_loss(
     include_stock_series: bool = True,
     execution: PlanExecution | None = None,
     auction: AuctionLegs | None = None,
+    include_latest_tables: bool = False,
+    next_open: tuple[str, dict[str, Decimal]] | None = None,
 ) -> dict[str, Any]:
     """Use a constant gross opening notional; incomplete minutes remain gaps."""
-    bps_factor = _LOSS_BPS_FACTOR if execution is not None else 10_000
     symbols = {ricequant_order_book_id(row["stock_code"]): row for row in trades}
     bars: dict[str, dict[str, dict[str, Any]]] = {symbol: {} for symbol in symbols}
     for row in minutes:
@@ -474,6 +598,7 @@ def build_minute_trade_loss(
          for symbol, trade in symbols.items() if symbol in opening_prices),
         Decimal(0),
     ) if not missing_open else None
+    denominator = loss_bps_denominator(opening_notional) if execution is not None else opening_notional
     stock_series = {}
     if include_stock_series:
         for symbol, trade in symbols.items():
@@ -496,27 +621,33 @@ def build_minute_trade_loss(
             if time(9, 30) <= cursor.time() <= time(11, 30) or time(13) <= cursor.time() <= time(15):
                 timeline.append(cursor.isoformat(sep=" ", timespec="milliseconds"))
             cursor += timedelta(minutes=1)
+    if next_open is not None:
+        next_open_ts, next_open_prices = next_open
+        timeline.append(next_open_ts)
+    else:
+        next_open_ts, next_open_prices = None, {}
     points = []
     for ts in timeline:
+        is_next_open = ts == next_open_ts
         buy_loss = Decimal(0)
         sell_loss = Decimal(0)
         priced_count = 0
         for symbol, trade in symbols.items():
             bar = bars[symbol].get(ts)
-            close = _price(bar["close"]) if bar else None
+            price = next_open_prices.get(symbol) if is_next_open else _price(bar["close"]) if bar else None
             opening = opening_prices.get(symbol)
-            priced = close is not None and opening is not None
-            loss = (close - opening) * trade["trade_qty"] if priced else None
+            priced = price is not None and opening is not None
+            loss = (price - opening) * trade["trade_qty"] if priced else None
             if loss is not None and trade["side"] == "SELL":
                 loss = -loss
             if include_stock_series:
                 stock_series[symbol]["points"].append({
                     "ts": ts,
-                    "close": float(close) if close is not None else None,
-                    "price_change_bps": float((close / opening - 1) * 10_000) if priced else None,
+                    ("open" if is_next_open else "close"): float(price) if price is not None else None,
+                    "price_change_bps": float((price / opening - 1) * 10_000) if priced else None,
                     "weighted_loss_bps": (
-                        float(loss / opening_notional * bps_factor)
-                        if loss is not None and opening_notional else None
+                        float(loss / denominator * 10_000)
+                        if loss is not None and denominator else None
                     ),
                     "loss_amount": float(loss) if loss is not None else None,
                 })
@@ -535,20 +666,43 @@ def build_minute_trade_loss(
             "loss_amount": float(loss) if complete else None,
             "buy_loss_amount": float(buy_loss) if complete else None,
             "sell_loss_amount": float(sell_loss) if complete else None,
-            "loss_bps": float(loss / opening_notional * bps_factor) if complete else None,
+            "loss_bps": float(loss / denominator * 10_000) if complete else None,
         })
+    minute_points = points
+    if next_open_ts is not None:
+        minute_points = points[:-1]
+        point = points[-1]
+        close = minute_points[-1] if minute_points and minute_points[-1]["ts"][11:16] == "15:00" else None
+        point["kind"] = "next_open"
+        point["overnight_change_bps"] = (
+            point["loss_bps"] - close["loss_bps"]
+            if point["loss_bps"] is not None and close is not None and close["loss_bps"] is not None else None
+        )
+        point["missing_stock_codes"] = [
+            trade["stock_code"] for symbol, trade in symbols.items() if symbol not in next_open_prices
+        ]
+    latest_tables = {} if include_latest_tables else None
     if execution is not None:
-        _add_execution_points(points, symbols, bars, opening_prices, execution, auction)
+        _add_execution_points(
+            points, symbols, bars, opening_prices, execution, auction, latest_tables,
+            next_open_prices=next_open_prices if next_open_ts is not None else None,
+        )
+    if latest_tables is not None and minute_points:
+        latest_tables["plan"] = _latest_trade_table(
+            minute_points[-1], _signed_plan(symbols).items(), symbols, bars, opening_prices,
+        )
     return {
         "trades": book,
         "stock_count": len(book),
         "buy_count": sum(row["side"] == "BUY" for row in book),
         "sell_count": sum(row["side"] == "SELL" for row in book),
         "open_amount": float(opening_notional) if opening_notional is not None else None,
+        "loss_bps_denominator": float(denominator) if denominator is not None else None,
         "missing_open_stock_codes": missing_open,
         "missing_minute_stock_codes": missing_minutes,
         "points": points,
         "stock_series": list(stock_series.values()),
+        **({"latest_tables": latest_tables} if latest_tables is not None else {}),
     }
 
 
@@ -594,6 +748,7 @@ def query_minute_trade_loss(
     request_id: str | None = None,
     historical: bool = False,
     include_execution: bool = False,
+    include_latest_tables: bool = False,
 ) -> dict[str, Any]:
     day = date.fromisoformat(trading_date).isoformat()
     params = {"account_id": account, "trader_id": trader, "trade_date": day}
@@ -676,7 +831,10 @@ def query_minute_trade_loss(
                 "incomplete_orders": auction.incomplete_orders,
                 "incomplete_fills": auction.incomplete_fills,
             }
-    result.update(build_minute_trade_loss(trades, minutes, execution=execution, auction=auction))
+    result.update(build_minute_trade_loss(
+        trades, minutes, execution=execution, auction=auction, include_latest_tables=include_latest_tables,
+        next_open=_load_next_open(clickhouse, stock_codes, day) if historical and minutes else None,
+    ))
     result["status"] = "ok" if trades else "no_trades"
     return result
 
@@ -693,16 +851,29 @@ def query_auction_trade_loss(
     if start > end:
         raise ValueError("start must be on or before end")
 
+    start_date = quote_literal(start.isoformat())
+    end_date = quote_literal(end.isoformat())
     calendar = clickhouse.query(f"""
-        SELECT DISTINCT toString(cal_date) AS trade_date
-        FROM dwd_trade_calendar
-        WHERE exchange = 'SSE' AND is_open = 1
-          AND cal_date BETWEEN toDate({quote_literal(start.isoformat())})
-                           AND toDate({quote_literal(end.isoformat())})
+        SELECT trade_date FROM (
+            SELECT DISTINCT toString(cal_date) AS trade_date
+            FROM dwd_trade_calendar
+            WHERE exchange = 'SSE' AND is_open = 1
+              AND cal_date BETWEEN toDate({start_date}) AND toDate({end_date})
+            UNION ALL
+            SELECT trade_date FROM (
+                SELECT toString(cal_date) AS trade_date
+                FROM dwd_trade_calendar
+                WHERE exchange = 'SSE' AND is_open = 1 AND cal_date > toDate({end_date})
+                ORDER BY cal_date
+                LIMIT 1
+            )
+        )
         ORDER BY trade_date
     """)
-    days = {row["trade_date"]: {"trade_date": row["trade_date"], "status": "missing_auction_plan",
-                                "valid_minutes": 0} for row in calendar}
+    sessions = [row["trade_date"] for row in calendar]
+    next_sessions = dict(zip(sessions, sessions[1:]))
+    days = {day: {"trade_date": day, "status": "missing_auction_plan", "valid_minutes": 0}
+            for day in sessions if day <= end.isoformat()}
     result = {"start": start.isoformat(), "end": end.isoformat(), "days": list(days.values()), "points": []}
     if not days:
         return result
@@ -714,18 +885,24 @@ def query_auction_trade_loss(
     """
     rows = mysql.query(
         f"""SELECT trade_date, request_id, target_version, updated_at,
-                   JSON_EXTRACT(payload, '$.quantities') AS quantities
+                   JSON_EXTRACT(payload, '$.quantities') AS quantities,
+                   JSON_UNQUOTE(JSON_EXTRACT(payload, '$.execution_timezone')) AS execution_timezone,
+                   JSON_UNQUOTE(JSON_EXTRACT(payload, '$.inputs.context.stage')) AS stage
         FROM live_target_plan
         WHERE {identity} AND status = 'committed'
-          AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.inputs.context.stage')) = 'opening_auction'
         ORDER BY trade_date, updated_at DESC, id DESC""",
         params,
     )
     plans = {}
+    newer_commit = {}
     for row in rows:
         day = str(row["trade_date"])
-        if day in days:
-            plans.setdefault(day, row)
+        if day not in days or day in plans:
+            continue
+        if row["stage"] == "opening_auction":
+            plans[day] = row, newer_commit.get(day)
+        else:
+            newer_commit[day] = row["updated_at"]
     if not plans:
         return result
 
@@ -742,8 +919,12 @@ def query_auction_trade_loss(
         )
         flat_days = {str(row["trade_date"]) for row in assets if _is_flat_asset(row)}
 
-    samples = defaultdict(list)
-    for day, plan in plans.items():
+    fields = {
+        "execution": ("delayed_loss", "pending_loss"),
+        "auction": ("submitted", "not_submitted", "filled", "remaining"),
+    }
+    samples = defaultdict(lambda: defaultdict(list))
+    for day, (plan, end_time) in plans.items():
         coverage = days[day]
         coverage.update(request_id=plan["request_id"], target_version=plan["target_version"],
                         planning_time=str(plan["updated_at"]))
@@ -758,36 +939,54 @@ def query_auction_trade_loss(
             coverage["status"] = "no_trades"
             continue
 
-        minutes = clickhouse.query(minute_loss_query([row["stock_code"] for row in trades], day, historical=True))
-        daily = build_minute_trade_loss(trades, minutes, include_stock_series=False)
-        valid = [point for point in daily["points"] if point["loss_bps"] is not None]
-        coverage.update(open_amount=daily["open_amount"], valid_minutes=len(valid))
+        stock_codes = [row["stock_code"] for row in trades]
+        minutes = clickhouse.query(minute_loss_query(stock_codes, day, historical=True))
         if not minutes:
-            coverage["status"] = "missing_minutes"
-        elif daily["missing_open_stock_codes"]:
+            coverage.update(status="missing_minutes", open_amount=None)
+            continue
+        day_params = {"account_id": account, "trader_id": trader, "trade_date": day}
+        plan_start = _shanghai_time(plan["updated_at"])
+        plan_end = _shanghai_time(end_time) if end_time is not None else None
+        source_timezone = ZoneInfo(plan["execution_timezone"] or SHANGHAI.key)
+        execution = _load_plan_execution(mysql, day_params, stock_codes, plan_start, plan_end, source_timezone)
+        auction = _load_auction_legs(mysql, day_params, trades, execution, plan["target_version"], source_timezone)
+        next_day = next_sessions.get(day)
+        daily = build_minute_trade_loss(
+            trades, minutes, include_stock_series=False, execution=execution, auction=auction,
+            next_open=_load_opening_prices(clickhouse, stock_codes, next_day) if next_day else None,
+        )
+        valid = [point for point in daily["points"] if point["loss_bps"] is not None and point.get("kind") != "next_open"]
+        coverage.update(open_amount=daily["open_amount"], valid_minutes=len(valid))
+        if daily["missing_open_stock_codes"]:
             coverage["status"] = "missing_open_prices"
         elif not valid:
             coverage["status"] = "missing_complete_minutes"
         else:
             coverage["status"] = "ok"
-        for point in valid:
-            samples[point["ts"][11:16]].append((daily["open_amount"], point["loss_amount"], point["loss_bps"]))
+        for point in daily["points"]:
+            minute = "next_open" if point.get("kind") == "next_open" else point["ts"][11:16]
+            if point["loss_bps"] is not None:
+                samples[minute]["plan"].append((point["loss_amount"], daily["loss_bps_denominator"]))
+            for group, names in fields.items():
+                values = point.get(group, {})
+                for name in names:
+                    if values.get(f"{name}_bps") is not None:
+                        samples[minute][name].append((values[f"{name}_amount"], values[f"{name}_bps_denominator"]))
 
     if samples:
-        for first, last in ((9 * 60 + 30, 11 * 60 + 30), (13 * 60, 15 * 60)):
-            for minute in range(first, last + 1):
-                label = f"{minute // 60:02d}:{minute % 60:02d}"
-                observations = samples.get(label, [])
-                open_amount = fsum(amount for amount, _, _ in observations)
-                result["points"].append({
-                    "minute": label,
+        labels = [f"{minute // 60:02d}:{minute % 60:02d}"
+                  for minute in (*range(9 * 60 + 30, 11 * 60 + 31), *range(13 * 60, 15 * 60 + 1))]
+        names = ("plan", *fields["execution"], *fields["auction"])
+        for label in (*labels, "next_open"):
+            series = {}
+            bucket = samples.get(label, {})
+            for name in names:
+                observations = bucket.get(name, [])
+                denominator = fsum(opening for _, opening in observations)
+                series[name] = {
+                    "loss_bps": fsum(loss for loss, _ in observations) / denominator * 10_000 if denominator else None,
                     "valid_days": len(observations),
-                    "open_amount": open_amount,
-                    "amount_weighted_bps": (
-                        fsum(loss for _, loss, _ in observations) / open_amount * 10_000 if observations else None
-                    ),
-                    "daily_mean_bps": (
-                        fsum(bps for _, _, bps in observations) / len(observations) if observations else None
-                    ),
-                })
+                    "loss_bps_denominator": denominator,
+                }
+            result["points"].append({"minute": label, "series": series})
     return result

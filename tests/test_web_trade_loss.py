@@ -75,12 +75,18 @@ class FakeMySql:
 
 
 class FakeClickHouse:
-    def __init__(self, minutes=None):
+    def __init__(self, minutes=None, *, next_day=None, next_open=None):
         self.minutes = MINUTES if minutes is None else minutes
+        self.next_day = next_day
+        self.next_open = [] if next_open is None else next_open
         self.calls = []
 
     def query(self, sql):
         self.calls.append(sql)
+        if "FROM dwd_trade_calendar" in sql:
+            return [{"trade_date": self.next_day}] if self.next_day else []
+        if "LIMIT 1 BY order_book_id" in sql:
+            return self.next_open
         return self.minutes
 
 
@@ -150,6 +156,22 @@ def auction_range_mysql():
 
         class AuctionRangeMySql:
             def query(self, sql, params):
+                if "FROM live_trade_realtime" in sql:
+                    if params["trade_date"] == "2026-11-13":
+                        return [
+                            execution_fill("auction", "000001.SZ", "BUY", 40, 10, "09:25:00"),
+                            execution_fill("before", "000001.SZ", "BUY", 10, 10, "10:59:00"),
+                            execution_fill("after", "000001.SZ", "BUY", 40, 10, "11:00:00"),
+                        ]
+                    return [{**execution_fill("auction", "000001.SZ", "SELL", 50, 11, "09:25:00"),
+                             "trade_time": "2026-11-16 09:25:00"}]
+                if "FROM live_order_realtime" in sql:
+                    day = params["trade_date"]
+                    buys = day == "2026-11-13"
+                    return [{"origin": "local", "client_order_id": "auction", "venue_order_id": "auction",
+                             "stock_code": "000001.SZ", "side": "BUY" if buys else "SELL",
+                             "quantity": 60 if buys else 50, "target_version": "chosen" if buys else "exit",
+                             "sent_at": f"{day} 09:24:00"}]
                 for name in params:
                     sql = sql.replace(f"%({name})s", f":{name}")
                 values = {key: value.isoformat() if isinstance(value, date) else value
@@ -160,25 +182,38 @@ def auction_range_mysql():
 
 
 class AuctionRangeClickHouse:
-    def __init__(self):
+    def __init__(self, *, next_open_available=True):
         self.calls = []
+        self.next_open_available = next_open_available
 
     def query(self, sql):
         self.calls.append(sql)
         if "FROM dwd_trade_calendar" in sql:
             assert "exchange = 'SSE' AND is_open = 1" in sql
-            start, end = re.findall(r"toDate\('(\d{4}-\d{2}-\d{2})'\)", sql)
-            return [{"trade_date": day} for day in ("2026-11-13", "2026-11-16", "2026-11-17", "2026-11-18",
-                                                    "2026-11-19", "2026-11-20") if start <= day <= end]
+            calendar = ("2026-11-13", "2026-11-16", "2026-11-17", "2026-11-18", "2026-11-19", "2026-11-20")
+            if "UNION ALL" in sql:
+                start, end, _ = re.findall(r"toDate\('(\d{4}-\d{2}-\d{2})'\)", sql)
+                within = [day for day in calendar if start <= day <= end]
+            else:
+                end, = re.findall(r"toDate\('(\d{4}-\d{2}-\d{2})'\)", sql)
+                within = []
+            return [{"trade_date": day} for day in within + [day for day in calendar if day > end][:1]]
 
         assert "FROM ricequant_stock_minute\n" in sql
         bars = [
             ("2026-11-13", "09:31", "000001.XSHE", 10, 10.1),
             ("2026-11-13", "09:32", "000001.XSHE", 10.1, 10),
-            ("2026-11-16", "09:31", "000001.XSHE", 10, 10.3),
+            ("2026-11-16", "09:31", "000001.XSHE", 11, 11.3),
             ("2026-11-16", "09:31", "600000.XSHG", 10, 10),
             ("2026-11-16", "09:32", "000001.XSHE", 10.3, 9),
         ]
+        if "LIMIT 1 BY order_book_id" in sql:
+            if not self.next_open_available:
+                return []
+            opening_bars = [bar for bar in bars if bar[1] == "09:31"]
+            opening_bars.append(("2026-11-17", "09:31", "000001.XSHE", 12, 12))
+            return [{"order_book_id": symbol, "open": opening}
+                    for day, _, symbol, opening, _ in opening_bars if f"'{day}'" in sql and f"'{symbol}'" in sql]
         return [
             {"ts": f"{day} {minute}:00", "order_book_id": symbol, "open": opening, "close": close}
             for day, minute, symbol, opening, close in bars if f"'{day}'" in sql and f"'{symbol}'" in sql
@@ -197,20 +232,22 @@ def test_auction_range_uses_only_committed_auction_plans_and_complete_minute_sam
         ("no_trades", 0), ("missing_minutes", 0),
     ]
     points = {point["minute"]: point for point in result["points"]}
-    assert points["09:31"] == {
-        "minute": "09:31", "valid_days": 2, "open_amount": 4000,
-        "amount_weighted_bps": -125, "daily_mean_bps": -50,
+    assert points["09:31"]["series"]["plan"] == {
+        "valid_days": 2, "loss_bps_denominator": 2100, "loss_bps": pytest.approx(-50 / 2100 * 10_000),
     }
-    assert points["09:32"] == {
-        "minute": "09:32", "valid_days": 1, "open_amount": 1000,
-        "amount_weighted_bps": 0, "daily_mean_bps": 0,
+    assert points["09:31"]["series"]["pending_loss"] == {
+        "valid_days": 2, "loss_bps_denominator": 1625, "loss_bps": pytest.approx(-39 / 1625 * 10_000),
     }
-    assert points["09:33"] == {
-        "minute": "09:33", "valid_days": 0, "open_amount": 0,
-        "amount_weighted_bps": None, "daily_mean_bps": None,
+    assert points["09:32"]["series"]["plan"] == {"valid_days": 1, "loss_bps_denominator": 500, "loss_bps": 0}
+    assert points["09:32"]["series"]["delayed_loss"] == {
+        "valid_days": 2, "loss_bps_denominator": 475, "loss_bps": pytest.approx(100 / 475 * 10_000),
     }
+    assert points["09:33"]["series"]["plan"] == {"valid_days": 0, "loss_bps_denominator": 0, "loss_bps": None}
     assert "12:00" not in points
-    assert len(clickhouse.calls) == 4
+    assert result["points"][-1]["minute"] == "next_open"
+    assert points["next_open"]["series"]["plan"] == {"valid_days": 1, "loss_bps_denominator": 500, "loss_bps": 2000}
+    assert points["next_open"]["series"]["delayed_loss"] == {"valid_days": 2, "loss_bps_denominator": 525, "loss_bps": 0}
+    assert len(clickhouse.calls) == 6
 
 
 def test_auction_range_single_day_matches_snapshot_with_same_request(auction_range_mysql):
@@ -218,13 +255,37 @@ def test_auction_range_single_day_matches_snapshot_with_same_request(auction_ran
     clickhouse = AuctionRangeClickHouse()
     result = query_auction_trade_loss(auction_range_mysql, clickhouse, account="A1", trader="T1", start=day, end=day)
     single = query_minute_trade_loss(auction_range_mysql, clickhouse, account="A1", trader="T1",
-                                     trading_date=day.isoformat(), request_id="chosen", historical=True)
-    points = {point["minute"]: point for point in result["points"] if point["valid_days"]}
-    assert len(points) == len(single["points"])
+                                     trading_date=day.isoformat(), request_id="chosen", historical=True,
+                                     include_execution=True)
+    points = {point["minute"]: point["series"] for point in result["points"]}
+    assert len(result["days"]) == 1
     for point in single["points"]:
-        aggregate = points[point["ts"][11:16]]
-        assert aggregate["daily_mean_bps"] == pytest.approx(point["loss_bps"])
-        assert aggregate["amount_weighted_bps"] == pytest.approx(point["loss_bps"])
+        key = "next_open" if point.get("kind") == "next_open" else point["ts"][11:16]
+        aggregate = points[key]
+        expected = {"plan": point["loss_bps"]}
+        for group, fields in (("execution", ("delayed_loss", "pending_loss")),
+                              ("auction", ("submitted", "not_submitted", "filled", "remaining"))):
+            expected.update({field: point[group][f"{field}_bps"] for field in fields})
+        assert set(aggregate) == set(expected)
+        for field, bps in expected.items():
+            assert aggregate[field]["loss_bps"] == pytest.approx(bps)
+    assert points["next_open"]["delayed_loss"]["loss_bps_denominator"] == 250
+
+
+def test_auction_range_keeps_gaps_for_unavailable_next_open_and_zero_quantity(auction_range_mysql):
+    day = date(2026, 11, 13)
+    clickhouse = AuctionRangeClickHouse(next_open_available=False)
+    read = auction_range_mysql.query
+    with patch.object(auction_range_mysql, "query", side_effect=lambda sql, params:
+                      [] if "FROM live_trade_realtime" in sql else read(sql, params)):
+        result = query_auction_trade_loss(auction_range_mysql, clickhouse, account="A1", trader="T1", start=day, end=day)
+
+    points = {point["minute"]: point["series"] for point in result["points"]}
+    blank = {"valid_days": 0, "loss_bps_denominator": 0, "loss_bps": None}
+    assert points["09:31"]["delayed_loss"] == points["09:31"]["filled"] == blank
+    assert points["09:31"]["pending_loss"] == points["09:31"]["plan"]
+    assert all(sample == blank for sample in points["next_open"].values())
+    assert result["days"][0]["valid_minutes"] == 2
 
 
 def test_auction_range_endpoint_handles_empty_and_inverted_ranges():
@@ -294,12 +355,17 @@ def test_execution_reprices_only_fills_through_each_minute_and_keeps_fixed_denom
         "start": "2026-11-13 09:24:30", "end": None,
         "incomplete_fill_count": 0, "unpriced_fill_count": 0,
     }
-    assert first["loss_bps"] == 500
+    assert result["loss_bps_denominator"] == 2250
+    assert first["loss_bps"] == 2000
     assert first["execution"] == pytest.approx({
-        "delayed_loss_amount": 190, "delayed_loss_open_amount": 1900, "delayed_loss_bps": 190 / 1900 * 5000,
-        "pending_loss_amount": 260, "pending_loss_open_amount": 2600, "pending_loss_bps": 260 / 2600 * 5000,
-        "actual_loss_amount": 50, "actual_loss_open_amount": 1900, "actual_loss_bps": 50 / 1900 * 5000,
-        "delay_cost_amount": 140, "delay_cost_open_amount": 1900, "delay_cost_bps": 140 / 1900 * 5000,
+        "delayed_loss_amount": 190, "delayed_loss_open_amount": 1900,
+        "delayed_loss_bps_denominator": 950, "delayed_loss_bps": 190 / 950 * 10000,
+        "pending_loss_amount": 260, "pending_loss_open_amount": 2600,
+        "pending_loss_bps_denominator": 1300, "pending_loss_bps": 260 / 1300 * 10000,
+        "actual_loss_amount": 50, "actual_loss_open_amount": 1900,
+        "actual_loss_bps_denominator": 950, "actual_loss_bps": 50 / 950 * 10000,
+        "delay_cost_amount": 140, "delay_cost_open_amount": 1900,
+        "delay_cost_bps_denominator": 950, "delay_cost_bps": 140 / 950 * 10000,
     })
     assert second["execution"]["delayed_loss_bps"] == second["loss_bps"]
     assert second["execution"]["pending_loss_bps"] is None
@@ -335,18 +401,29 @@ def test_auction_splits_planned_quantities_and_uses_each_legs_own_open_amount():
             execution_fill("continuous", "300002.SZ", "SELL", 50, 29, "09:30:40", origin="broker"),
         ],
     )
-    report = query_report(mysql, FakeClickHouse(), include_execution=True)
+    report = query_report(mysql, FakeClickHouse(), include_execution=True, include_latest_tables=True)
     assert report["auction"] == {"incomplete_orders": False, "incomplete_fills": False}
     first, second = report["points"]
     assert first["auction"] == pytest.approx({
-        "submitted_open_amount": 2600, "submitted_amount": 260, "submitted_bps": 500,
-        "not_submitted_open_amount": 1900, "not_submitted_amount": 190, "not_submitted_bps": 500,
-        "filled_open_amount": 400, "filled_amount": 40, "filled_bps": 500,
-        "remaining_open_amount": 4100, "remaining_amount": 410, "remaining_bps": 500,
+        "submitted_open_amount": 2600, "submitted_amount": 260, "submitted_bps": 2000, "submitted_bps_denominator": 1300,
+        "not_submitted_open_amount": 1900, "not_submitted_amount": 190, "not_submitted_bps": 2000,
+        "not_submitted_bps_denominator": 950,
+        "filled_open_amount": 400, "filled_amount": 40, "filled_bps": 2000, "filled_bps_denominator": 200,
+        "remaining_open_amount": 4100, "remaining_amount": 410, "remaining_bps": 2000, "remaining_bps_denominator": 2050,
     })
     assert second["auction"]["remaining_open_amount"] == 4100
     assert second["auction"]["remaining_amount"] == -410
     assert second["execution"]["pending_loss_open_amount"] == 2600
+    tables = report["latest_tables"]
+    assert set(tables) == {"plan", "delayed_loss", "pending_loss", "submitted", "not_submitted", "filled", "remaining"}
+    for field, table in tables.items():
+        assert table["ts"] == second["ts"]
+        assert all("loss_bps" not in row for row in table["rows"])
+        assert table["summary"]["open_amount"] == sum(row["open_amount"] for row in table["rows"])
+        assert table["summary"]["current_amount"] == sum(row["current_amount"] for row in table["rows"])
+        curve = second if field == "plan" else second["execution"] if field.endswith("_loss") else second["auction"]
+        assert table["summary"]["loss_bps"] == curve["loss_bps" if field == "plan" else f"{field}_bps"]
+        assert table["summary"]["loss_amount"] == curve["loss_amount" if field == "plan" else f"{field}_amount"]
 
 
 def test_auction_submission_query_counts_sent_rejections_and_skips_unsent_or_synthetic_orders():
@@ -491,9 +568,10 @@ def test_execution_assigns_fills_to_the_active_plan_at_subsecond_boundaries(hist
         {"order_book_id": "000001.XSHE", "ts": f"2026-11-13 {timestamp}", "open": 10, "close": 12}
         for timestamp in ("09:31:00", "09:35:00", "13:30:00", "13:31:00")
     ]
-    morning = query_report(
-        mysql, FakeClickHouse(minutes), request_id="p1", include_execution=True, historical=historical,
-    )
+    clickhouse = FakeClickHouse(minutes, next_day="2026-11-16", next_open=[
+        {"order_book_id": "000001.XSHE", "open": 13},
+    ])
+    morning = query_report(mysql, clickhouse, request_id="p1", include_execution=True, historical=historical)
     morning_points = {point["ts"][11:16]: point for point in morning["points"]}
     assert morning["execution"]["end"] == "2026-11-13 13:30:30.500000"
     assert morning_points["09:31"]["execution"]["delayed_loss_bps"] is None
@@ -501,6 +579,13 @@ def test_execution_assigns_fills_to_the_active_plan_at_subsecond_boundaries(hist
     assert morning_points["09:31"]["execution"]["pending_loss_bps"] == morning_points["09:31"]["loss_bps"]
     assert morning_points["13:30"]["execution"]["delayed_loss_amount"] == 80
     assert "execution" not in morning_points["13:31"]
+    if historical:
+        next_open = morning["points"][-1]
+        assert next_open["kind"] == "next_open"
+        assert next_open["execution"]["delayed_loss_amount"] == 150
+        assert next_open["execution"]["pending_loss_amount"] == 150
+    else:
+        assert "kind" not in morning["points"][-1]
 
     afternoon = query_report(mysql, FakeClickHouse(minutes), include_execution=True, historical=historical)
     afternoon_points = {point["ts"][11:16]: point for point in afternoon["points"]}
@@ -581,8 +666,9 @@ def test_pending_loss_bp_uses_its_own_open_notional_even_when_a_completed_stock_
     assert first["execution"]["delayed_loss_bps"] is None
     assert first["execution"]["pending_loss_open_amount"] == 100000
     assert first["execution"]["pending_loss_amount"] == 1000
-    assert first["execution"]["pending_loss_bps"] == 50
-    assert second["execution"]["pending_loss_bps"] == -50
+    assert first["execution"]["pending_loss_bps_denominator"] == 50000
+    assert first["execution"]["pending_loss_bps"] == 200
+    assert second["execution"]["pending_loss_bps"] == -200
 
 
 @pytest.mark.parametrize(("quantity", "timestamp", "priced_minutes"), [(None, "09:32:00", 1), (100, None, 0)])
@@ -590,7 +676,7 @@ def test_incomplete_fills_do_not_turn_into_unfilled_orders(quantity, timestamp, 
     mysql = FakeMySql(fills=[execution_fill("unknown", "000001.SZ", "BUY", quantity, 10, timestamp)])
     result = query_report(mysql, FakeClickHouse(), include_execution=True)
     assert result["execution"]["incomplete_fill_count"] == 1
-    assert result["points"][0]["loss_bps"] == 500
+    assert result["points"][0]["loss_bps"] == 2000
     assert sum("execution" in point for point in result["points"]) == priced_minutes
 
 
@@ -876,7 +962,7 @@ def test_snapshot_endpoint_uses_selected_date_and_plan_with_historical_minutes()
     assert result["trade_date"] == "2026-11-13"
     assert result["selected_request_id"] == "p1"
     first, second = result["points"]
-    assert first["loss_bps"] == 500.0
+    assert first["loss_bps"] == 2000.0
     assert first["execution"]["delayed_loss_amount"] == 40
     assert first["execution"]["pending_loss_amount"] == 410
     assert first["execution"]["delay_cost_amount"] == 40
@@ -886,12 +972,77 @@ def test_snapshot_endpoint_uses_selected_date_and_plan_with_historical_minutes()
     assert second["execution"]["actual_loss_amount"] == -210
     assert any("FROM live_trade_realtime" in sql and "FROM live_trade " in sql for sql, _ in data.reader.calls)
     assert all(params["trade_date"] == "2026-11-13" for _, params in data.reader.calls)
-    sql, = data.clickhouse.calls
+    sql, calendar_sql = data.clickhouse.calls
     assert "FROM ricequant_stock_minute\n" in sql
     assert "trading_date = toDate32('2026-11-13')" in sql
     assert "'000001.XSHE'" in sql and "'600000.XSHG'" in sql
     assert "'300001.XSHE'" not in sql
     assert "received_at" not in sql
+    assert "cal_date > toDate('2026-11-13')" in calendar_sql
+
+
+@pytest.mark.parametrize("missing_open", [False, True])
+def test_historical_plan_extends_to_next_trading_open_with_same_book(missing_open):
+    closes = {"000001.XSHE": 9, "300002.XSHE": 31, "600000.XSHG": 22}
+    minutes = MINUTES + [
+        {"order_book_id": symbol, "ts": "2026-11-13 15:00:00", "open": price, "close": price}
+        for symbol, price in closes.items()
+    ]
+    opens = {"000001.XSHE": 11, "300002.XSHE": 32, "600000.XSHG": 21}
+    if missing_open:
+        opens.pop("300002.XSHE")
+    clickhouse = FakeClickHouse(minutes, next_day="2026-11-16", next_open=[
+        {"order_book_id": symbol, "open": price} for symbol, price in opens.items()
+    ])
+    mysql = FakeMySql(
+        orders=[{
+            "origin": "local", "client_order_id": "auction", "venue_order_id": "venue",
+            "stock_code": "000001.SZ", "side": "BUY", "quantity": 60,
+            "target_version": "v1", "sent_at": "2026-11-13 09:24:59",
+        }],
+        fills=[
+            execution_fill("auction", "000001.SZ", "BUY", 40, 10, "09:25:00"),
+            execution_fill("exit", "300002.SZ", "SELL", 50, 31, "14:59:00"),
+            execution_fill("after-close", "000001.SZ", "BUY", 60, 9, "15:01:00"),
+        ],
+    )
+    result = query_report(mysql, clickhouse, historical=True, include_execution=True)
+
+    close, next_open = result["points"][-2:]
+    assert close["ts"] == "2026-11-13 15:00:00.000"
+    assert close["loss_amount"] == -350
+    assert next_open["ts"] == "2026-11-16 09:30:00.000"
+    assert next_open["kind"] == "next_open"
+    execution = next_open["execution"]
+    auction = next_open["auction"]
+    assert execution["pending_loss_amount"] == -40
+    assert execution["pending_loss_bps"] == pytest.approx(-40 / 1300 * 10_000)
+    assert execution["actual_loss_amount"] == close["execution"]["actual_loss_amount"] == -50
+    assert auction["submitted_bps"] == 2000
+    assert auction["filled_bps"] == 2000
+    buy = result["stock_series"][0]["points"][-1]
+    assert buy["open"] == 11
+    assert buy["price_change_bps"] == 1000
+    if missing_open:
+        assert next_open["loss_bps"] is None
+        assert next_open["overnight_change_bps"] is None
+        assert next_open["missing_stock_codes"] == ["300002.SZ"]
+        assert execution["delayed_loss_bps"] is None
+        assert auction["not_submitted_bps"] is None
+        assert auction["remaining_bps"] is None
+    else:
+        assert next_open["loss_amount"] == -100
+        assert next_open["loss_bps"] == pytest.approx(-100 / 2250 * 10_000)
+        assert next_open["overnight_change_bps"] == pytest.approx(250 / 2250 * 10_000)
+        assert execution["delayed_loss_bps"] == pytest.approx(-60 / 950 * 10_000)
+        assert auction["not_submitted_bps"] == pytest.approx(-160 / 1950 * 10_000)
+        assert auction["remaining_bps"] == pytest.approx(-140 / 2050 * 10_000)
+        assert sum(stock["points"][-1]["weighted_loss_bps"] for stock in result["stock_series"]) == pytest.approx(
+            next_open["loss_bps"],
+        )
+    assert "cal_date > toDate('2026-11-13')" in clickhouse.calls[1]
+    assert "toDate32('2026-11-16')" in clickhouse.calls[2]
+    assert "09:30:00" in clickhouse.calls[2] and "09:31:00" in clickhouse.calls[2]
 
 
 def test_planning_dates_are_scoped_to_committed_plans_for_the_account():
