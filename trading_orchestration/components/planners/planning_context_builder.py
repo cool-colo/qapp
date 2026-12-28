@@ -1,11 +1,23 @@
 from __future__ import annotations
 from datetime import date
+from decimal import Decimal
 from typing import Any, Protocol
 import math
 import pandas as pd
 from strategies.tick_snapshot import TickSnapshot
 from strategies.opening_auction import auction_time
 from strategies.model_target_planners.base import ModelTargetPlanningContext, ModelTargetInstrumentContext
+
+
+def _auction_virtual_match_quantity(tick: TickSnapshot, start_ns: int, end_ns: int, multiplier: int) -> int:
+    if tick.ts_event is None or not start_ns <= tick.ts_event < end_ns:
+        return 0
+    price, volume = tick.bid_price, tick.bid_vol
+    if (price is None or price != tick.ask_price or not math.isfinite(price) or price <= 0
+            or volume is None or volume != tick.ask_vol or not math.isfinite(volume) or volume <= 0):
+        return 0
+    shares = Decimal(str(volume)) * multiplier
+    return int(shares) if shares == shares.to_integral_value() else 0
 
 
 class PlanningContextProvider(Protocol):
@@ -50,6 +62,10 @@ class PlanningContextBuilder:
         else:
             instruments = {i: ModelTargetInstrumentContext(previous_close=close)
                            for i, close in self.host._last_close.items()}
+            if stage == "opening_auction":
+                midnight = pd.Timestamp(trading_date, tz=self.host.config.timezone_name)
+                start_ns = midnight.replace(hour=9, minute=15).value
+                end_ns = midnight.replace(hour=9, minute=25).value
             for instrument_id, fields in snapshot.items():
                 i = str(instrument_id)
                 tick = TickSnapshot.from_fields(fields)
@@ -68,6 +84,9 @@ class PlanningContextBuilder:
                     price_source=("auction_indicative" if stage == "opening_auction" else "full_tick_last")
                                  if price is not None else None,
                     price_ts_event=tick.ts_event,
+                    auction_virtual_match_quantity=_auction_virtual_match_quantity(
+                        tick, start_ns, end_ns, self.host.config.auction_depth_quantity_multiplier,
+                    ) if stage == "opening_auction" else None,
                 )
         return ModelTargetPlanningContext(
             trading_date=trading_date, stage=stage, instruments=instruments,

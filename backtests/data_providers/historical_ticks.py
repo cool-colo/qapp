@@ -38,6 +38,8 @@ class HistoricalTick:
         price = self.bid_price if self.kind in {'indicative', 'auction', 'closing_auction'} else self.last_price
         return {
             'open': self.open_price, 'last_price': price, 'last_close': self.previous_close,
+            'bid_price': self.bid_price, 'ask_price': self.ask_price,
+            'bid_vol': self.bid_size, 'ask_vol': self.ask_size,
             'open_int': 12 if self.kind == 'indicative' else 13, 'ts_event': self.ts_event,
         }
 

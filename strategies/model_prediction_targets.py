@@ -1045,6 +1045,14 @@ class TargetModelPredictionsStrategy(OrchestratedStrategyMixin, TargetQuantitySt
                 f"investable_asset <= holdings_value: investable_asset={investable_asset} "
                 f"holdings_value={holdings_value} total_asset={total_asset} ")
             investable_asset = float(holdings_value) * 1.005
+        auction_quantities = None
+        if (planning_context is not None and planning_context.stage == "opening_auction"
+                and self.config.risk_manager_risk_model_id.strip() == "topn_openauction_qtylimits_client_g"):
+            auction_quantities = {}
+            for item in (*candidates, *current_holdings):
+                inputs = planning_context.instruments.get(item.instrument_id)
+                quantity = None if inputs is None else inputs.auction_virtual_match_quantity
+                auction_quantities[item.stock_code] = quantity or 0
         request = ModelTargetPlanningRequest(
             trading_date=trading_date,
             signal_date=signal_date,
@@ -1057,6 +1065,7 @@ class TargetModelPredictionsStrategy(OrchestratedStrategyMixin, TargetQuantitySt
             investable_asset=investable_asset,
             open_prices=open_prices,
             account_id=account_id,
+            auction_virtual_match_quantities=auction_quantities,
         )
         return request, forced_exits
 

@@ -20,6 +20,7 @@ class ModelTargetInstrumentContext:
     market_status: MarketStatusAction | None = None
     price_source: str | None = None
     price_ts_event: int | None = None
+    auction_virtual_match_quantity: int | None = None
 
 
 @dataclass(frozen=True)
@@ -130,6 +131,7 @@ class ModelTargetPlanningRequest:
     investable_asset: float | None = None  # total asset net of trading buffer (sizing basis)
     open_prices: dict[str, float] = field(default_factory=dict)  # instrument_id -> price
     account_id: str | None = None
+    auction_virtual_match_quantities: dict[str, int] | None = None
 
 
 class ModelTargetPlanner:

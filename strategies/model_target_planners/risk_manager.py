@@ -101,6 +101,9 @@ class RiskManagerModelTargetPlanner(ModelTargetPlanner):
             payload["total_asset"] = float(investable)
         if request.account_id is not None:
             payload["account_id"] = request.account_id
+        if request.auction_virtual_match_quantities is not None:
+            payload["trade_quantity_limits_source"] = "client"
+            payload["auction_virtual_match_quantities"] = request.auction_virtual_match_quantities
         return payload
 
     @staticmethod

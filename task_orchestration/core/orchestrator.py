@@ -46,6 +46,7 @@ class TaskOrchestrator:
         self.lifecycle = "initializing"
         self._bootstrap_id: str | None = None
         self.paused = False
+        self.min_execution_priority: int | None = None
 
     def register(self, spec: TaskSpec, factory: Callable[[], TaskProcess],
                  trigger: TriggerPolicy | None = None, *, bootstrap: bool = False) -> None:
@@ -173,6 +174,10 @@ class TaskOrchestrator:
         if self.lifecycle == "stopping" and not self._owners:
             self.lifecycle = "stopped"
 
+    def _below_min_priority(self, run: TaskRun) -> bool:
+        return (self.min_execution_priority is not None and run.task_id != self._bootstrap_id
+                and self._bindings[run.task_id].spec.priority < self.min_execution_priority)
+
     def _candidate(self, scope: str) -> TaskRun | None:
         if self.paused or self.lifecycle in {"stopping", "stopped"}:
             return None
@@ -180,6 +185,7 @@ class TaskOrchestrator:
                   if self._bindings[r.task_id].spec.scope == scope
                   and self._bindings[r.task_id].spec.enabled
                   and r.state in {RunState.QUEUED, RunState.SUSPENDED}
+                  and not self._below_min_priority(r)
                   and (r.proposal.expires_ns is None or self._now < r.proposal.expires_ns)
                   and (self.lifecycle == "ready" or r.task_id == self._bootstrap_id)]
         return min(queued, key=lambda r: (-self._bindings[r.task_id].spec.priority,
@@ -194,6 +200,7 @@ class TaskOrchestrator:
     def _step_scope(self, scope: str) -> None:
         owner = self._runs.get(self._owners.get(scope, ""))
         candidate = self._candidate(scope)
+        below_min = owner is not None and self._below_min_priority(owner)
         if owner is None:
             if candidate is None:
                 return
@@ -201,17 +208,18 @@ class TaskOrchestrator:
             self._owners[scope] = owner.run_id
             self._begin_cleanup(owner, "entry", "before_task_start")
         elif (owner.final_decision is not None or self.paused or self.lifecycle == "stopping"
-              or self._preempts(candidate, owner)):
-            if (self.paused or self.lifecycle == "stopping"
-                    or (owner.final_decision is None and self._preempts(candidate, owner))):
+              or below_min or self._preempts(candidate, owner)):
+            if self.paused or self.lifecycle == "stopping" or owner.final_decision is None:
                 owner.cleanup_forced = True
+            reason = "below_min_execution_priority" if below_min else "higher_priority"
             if owner.phase == "executing":
                 self._begin_cleanup(owner, "exit",
                                     owner.final_decision.reason if owner.final_decision else
-                                    "pause" if self.paused else "higher_priority", candidate)
+                                    "pause" if self.paused else reason, candidate)
             elif owner.cleanup_kind == "reenter":
                 owner.cleanup_kind = "exit"
-                self._record(owner, "CLEANUP_REDIRECTED", "exit_requested_during_cleanup",
+                self._record(owner, "CLEANUP_REDIRECTED",
+                             reason if below_min else "exit_requested_during_cleanup",
                              {"candidate_run_id": None if candidate is None else candidate.run_id,
                               "final_reason": None if owner.final_decision is None else owner.final_decision.reason})
 
@@ -224,7 +232,7 @@ class TaskOrchestrator:
             owner.cleanup_kind = None
             self._stabilizers.pop(scope, None)
             if (kind == "reenter" and owner.final_decision is None and not self.paused
-                    and self.lifecycle != "stopping"):
+                    and self.lifecycle != "stopping" and not self._below_min_priority(owner)):
                 self._epoch += 1
                 owner.owner_epoch = self._epoch
                 owner.cleanup_forced = False
@@ -470,6 +478,7 @@ class TaskOrchestrator:
     def snapshot(self) -> dict:
         with self._lock:
             return {"lifecycle": self.lifecycle, "paused": self.paused, "time_ns": self._now,
+                    "min_execution_priority": self.min_execution_priority,
                     "revision": self._sequence, "owners": dict(self._owners),
                     "tasks": {k: {"enabled": b.spec.enabled, "priority": b.spec.priority,
                                   "skip_entry_cleanup": b.spec.skip_entry_cleanup,

@@ -57,6 +57,13 @@ def coerce_tick_fields(tick: Any) -> dict[str, float | int]:
         return {}
     coerced: dict[str, float | int] = {}
     for key, value in tick.items():
+        if key in ("bid_price", "ask_price", "bid_vol", "ask_vol"):
+            if isinstance(value, (list, tuple)):
+                if not value:
+                    continue
+                value = value[0]
+            if isinstance(value, bool):
+                continue
         try:
             # Keep source milliseconds and Nautilus nanoseconds as integers.
             # Converting epoch nanoseconds through float loses precision.
@@ -66,7 +73,7 @@ def coerce_tick_fields(tick: Any) -> dict[str, float | int]:
                     coerced[str(key)] = timestamp
             else:
                 coerced[str(key)] = float(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
     if "time_ms" in coerced:
         coerced["ts_event"] = int(coerced["time_ms"]) * 1_000_000
@@ -395,6 +402,10 @@ _BIG_QMT_TICK_FIELD_MAP = {
     "volume": "volume",
     "pvolume": "pvolume",
     "openInt": "open_int",
+    "bidPrice": "bid_price",
+    "askPrice": "ask_price",
+    "bidVol": "bid_vol",
+    "askVol": "ask_vol",
 }
 
 
@@ -471,11 +482,6 @@ class BigQmtBrokerDataSource:
         for src, dst in _BIG_QMT_TICK_FIELD_MAP.items():
             if src in raw_tick:
                 renamed[dst] = raw_tick[src]
-        # Top-of-book bid/ask from the level arrays (QMT proxy tick exposes these too).
-        for side, price_key in (("bid", "bidPrice"), ("ask", "askPrice")):
-            prices = raw_tick.get(price_key)
-            if isinstance(prices, (list, tuple)) and prices:
-                renamed[f"{side}_price"] = prices[0]
         return coerce_tick_fields(renamed)
 
     def divid_events(

@@ -60,13 +60,15 @@ class ActiveExecution:
             raise ValueError("交易已暂停，请恢复后重新开启")
         if engine.lifecycle != "ready" or engine.paused:
             raise ValueError("调度器尚未就绪或已暂停")
-        if not engine.snapshot()["tasks"]["normal_execution"]["enabled"]:
+        normal = engine.snapshot()["tasks"]["normal_execution"]
+        if not normal["enabled"]:
             raise ValueError("正常执行任务已停用")
         if now.date() not in host._trading_dates or not self._has_remaining_window(now):
             raise ValueError("当日没有剩余的主动执行时段")
         if not self.session.enabled:
             self.session = ActiveExecutionSession(uuid4().hex, now.date(), pause_generation,
                                                   now.isoformat(), status="waiting")
+            engine.min_execution_priority = normal["priority"]
             self._event("start", "operator")
             engine.reevaluate()
         return self.session.session_id
@@ -178,6 +180,7 @@ class ActiveExecution:
         session.status, session.reason = self._status(snapshot, run, execution)
         if session.status == "inactive":
             session.finished_at = self.bridge.local_now().isoformat()
+            self.bridge.engine.min_execution_priority = None
             self._event("cleanup_completed", session.reason)
             self.bridge.engine.reevaluate()
         elif session.status != previous:

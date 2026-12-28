@@ -1,5 +1,6 @@
 from datetime import date
 from dataclasses import replace as replace_row
+from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 import unittest
@@ -13,6 +14,7 @@ from tests.orchestration_helpers import cycle, start_runtime
 from tests.test_opening_auction import replay_fixture, timestamp
 from tests.test_orchestration_replay import morning_rows, WeightedPlanner
 from trading_orchestration.configuration.orchestration_config import OrchestrationConfig
+from trading_orchestration.contexts.exposure_context import ExposurePositionContext, FormalTarget, HoldingSnapshot
 
 
 DAY = date(2026, 7, 8)
@@ -44,6 +46,8 @@ class ActiveExecutionTest(unittest.TestCase):
         self.bridge.submit_active_execution("start")
         state = self.advance()
         self.assertTrue(state["enabled"], state)
+        self.assertEqual(self.bridge.state()["min_execution_priority"],
+                         self.bridge.config.tasks["normal_execution"].priority)
         return state
 
     def test_stop_waits_for_inflight_and_late_reports_without_forcing_reconciliation(self):
@@ -64,6 +68,7 @@ class ActiveExecutionTest(unittest.TestCase):
             self.bridge.submit_active_execution("stop", state["session_id"])
             self.bridge.submit_active_execution("stop", state["session_id"])
             self.assertEqual(self.advance(1)["status"], "stopping")
+            self.assertIsNotNone(self.bridge.state()["min_execution_priority"])
             cancel.assert_called_once_with(orders[0])
             self.bridge.submit_active_execution("start")
             self.assertEqual(self.advance(1)["last_command"]["status"], "rejected")
@@ -75,6 +80,7 @@ class ActiveExecutionTest(unittest.TestCase):
             self.host._execution_activity += 1
             done = self.advance()
             self.assertEqual(done["status"], "inactive")
+            self.assertIsNone(self.bridge.state()["min_execution_priority"])
             self.assertTrue(done["finished_at"])
             reconciler.reconcile_once.assert_not_called()
             self.host._converge_to_target.assert_not_called()
@@ -94,6 +100,7 @@ class ActiveExecutionTest(unittest.TestCase):
             self.bridge.submit_active_execution("start")
         self.host.trading_controller.set_pause(TradingPause())
         self.assertEqual(self.advance()["status"], "inactive")
+        self.assertIsNone(self.bridge.state()["min_execution_priority"])
         new = self.start()
         self.bridge.submit_active_execution("stop", state["session_id"])
         current = self.advance()
@@ -144,6 +151,7 @@ class ActiveExecutionTest(unittest.TestCase):
         self.assertEqual(self.advance()["status"], "running")
         self.set_time("15:00:00")
         self.assertEqual(self.advance()["status"], "inactive")
+        self.assertIsNone(self.bridge.state()["min_execution_priority"])
         self.bridge.submit_active_execution("start")
         self.assertEqual(self.advance()["last_command"]["status"], "rejected")
 
@@ -162,6 +170,7 @@ class ActiveExecutionTest(unittest.TestCase):
         self.start()
         self.bridge.submit_control("enable", {"task_id": "normal_execution", "enabled": False})
         self.assertEqual(self.advance()["status"], "inactive")
+        self.assertIsNone(self.bridge.state()["min_execution_priority"])
         self.bridge.submit_active_execution("start")
         self.assertEqual(self.advance()["last_command"]["status"], "rejected")
 
@@ -170,6 +179,53 @@ class ActiveExecutionTest(unittest.TestCase):
             self.assertEqual(self.start()["status"], "satisfied")
             self.assertIsNone(self.bridge.engine.owner_task())
         self.assertEqual(self.advance()["status"], "running")
+
+    def test_stale_cash_queues_correction_but_cannot_replan_after_target_achieved(self):
+        state = self.start()
+        self.assertEqual(state["status"], "running")
+        self.bridge.submit_control("enable", {"task_id": "exposure_correction", "enabled": True})
+        market_value = Decimal("951285.06")
+        target = FormalTarget(self.host._target_version, DAY.isoformat(), {"portfolio": Decimal(1)},
+                              {"portfolio": Decimal("0.950067720586234293")},
+                              Decimal("233980.9454"), Decimal("997497.7146"))
+        stale = ExposurePositionContext(self.host.clock.timestamp_ns(), DAY.isoformat(), 1,
+                                        market_value + Decimal("344998.82"),
+                                        {"portfolio": HoldingSnapshot(Decimal(1), market_value)}, target)
+        provider = self.bridge.snapshot_provider
+        with patch.object(self.host, "automatic_replanning_allowed", return_value=True), \
+                patch.object(provider, "capture_positions", return_value=stale) as positions, \
+                patch.object(provider, "capture_planning") as planning, \
+                patch.object(self.bridge, "target_satisfied", return_value=True):
+            self.assertEqual(self.advance(8)["status"], "satisfied")
+            self.assertIsNone(self.bridge.engine.owner_task())
+            queued = [run for run in self.bridge.state()["runs"] if run["task_id"] == "exposure_correction"]
+            self.assertEqual([run["state"] for run in queued], ["queued"])
+            self.assertFalse(any(record.action == "ADMITTED" and record.task_id == "exposure_correction"
+                                 for record in self.bridge.engine.records))
+            positions.return_value = replace_row(stale, total_assets=market_value + Decimal("284343.82"))
+            self.bridge.submit_active_execution("stop", state["session_id"])
+            self.assertEqual(self.advance(8)["status"], "inactive")
+            resumed = next(run for run in self.bridge.state()["runs"] if run["run_id"] == queued[0]["run_id"])
+            self.assertEqual(resumed["reason"], "exposure_within_tolerance")
+            self.assertEqual(resumed["state"], "succeeded")
+            planning.assert_not_called()
+
+    def test_satisfied_start_suspends_running_correction_until_stop(self):
+        self.bridge.submit_control("enable", {"task_id": "exposure_correction", "enabled": True})
+        self.bridge.request("exposure_correction")
+        with patch("trading_orchestration.tasks.exposure_correction_task.ExposureCorrectionTask.advance",
+                   return_value=Decision(RunState.RUNNING, "correcting")) as correction, \
+                patch.object(self.bridge, "target_satisfied", return_value=True):
+            self.assertEqual(self.advance()["owner_task"], "exposure_correction")
+            run_id = correction.call_args.args[0].run_id
+            correction.reset_mock()
+            state = self.start()
+            self.assertEqual(state["status"], "satisfied")
+            self.assertIsNone(self.bridge.engine.owner_task())
+            correction.assert_not_called()
+            self.bridge.submit_active_execution("stop", state["session_id"])
+            self.assertEqual(self.advance()["owner_task"], "exposure_correction")
+            self.assertEqual(correction.call_args.args[0].run_id, run_id)
 
     def test_temporary_target_cannot_hide_formal_demand_and_correction_resumes(self):
         formal = self.host._target_version
@@ -198,8 +254,10 @@ class ActiveExecutionTest(unittest.TestCase):
         self.host._execution_state_reconciler.configure(boundary, "09:15", 30)
         self.bridge.submit_active_execution("stop", state["session_id"])
         self.assertEqual(self.advance(2)["status"], "cleanup_blocked")
+        self.assertIsNotNone(self.bridge.state()["min_execution_priority"])
         self.assertEqual(self.bridge.engine.owner_task(), "normal_execution")
         self.assertEqual(self.advance(16)["status"], "inactive")
+        self.assertIsNone(self.bridge.state()["min_execution_priority"])
         self.assertEqual(boundary.call_count, 2)
 
     def test_end_during_higher_priority_task_does_not_cancel_its_orders(self):
@@ -208,9 +266,11 @@ class ActiveExecutionTest(unittest.TestCase):
                    return_value=Decision(RunState.RUNNING, "planning")):
             self.bridge.request("manual_replan")
             self.assertEqual(self.advance()["status"], "preempted")
+            self.assertIsNotNone(self.bridge.state()["min_execution_priority"])
             self.bridge.submit_active_execution("stop", state["session_id"])
             with patch.object(self.host, "cancel_for_replanning") as cancel:
                 self.assertEqual(self.advance()["status"], "inactive")
+                self.assertIsNone(self.bridge.state()["min_execution_priority"])
                 self.assertEqual(self.bridge.engine.owner_task(), "manual_replan")
                 cancel.assert_not_called()
 

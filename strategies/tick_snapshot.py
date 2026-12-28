@@ -35,6 +35,10 @@ class TickSnapshot:
     open_int: int | None = None
     last_settlement_price: float | None = None
     ts_event: int | None = None
+    bid_price: float | None = None
+    ask_price: float | None = None
+    bid_vol: float | None = None
+    ask_vol: float | None = None
 
     @classmethod
     def from_fields(cls, fields: Any) -> "TickSnapshot":
@@ -59,20 +63,24 @@ class TickSnapshot:
             open_int=open_int,
             last_settlement_price=cls._float_or_none(fields.get("last_settlement_price")),
             ts_event=cls._int_or_none(fields.get("ts_event")),
+            bid_price=cls._float_or_none(fields.get("bid_price")),
+            ask_price=cls._float_or_none(fields.get("ask_price")),
+            bid_vol=cls._float_or_none(fields.get("bid_vol")),
+            ask_vol=cls._float_or_none(fields.get("ask_vol")),
         )
 
     @staticmethod
     def _float_or_none(value: Any) -> float | None:
         try:
             return float(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
 
     @staticmethod
     def _int_or_none(value: Any) -> int | None:
         try:
             return int(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
 
 

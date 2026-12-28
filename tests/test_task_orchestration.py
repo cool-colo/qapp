@@ -124,6 +124,59 @@ class OrchestratorTest(unittest.TestCase):
         engine.set_enabled("b", False)
         self.assertEqual(engine.snapshot()["runs"][-1]["state"], "cancelled")
 
+    def test_priority_floor_keeps_queue_and_deadlines_but_allows_peers_and_higher(self):
+        engine = self.engine()
+        engine.min_execution_priority = 7
+        for name, priority in (("low", 4), ("expired", 5), ("peer", 7), ("high", 8)):
+            engine.register(TaskSpec(name, priority), lambda: Process(done=True))
+            engine.submit(name, Proposal(name, expires_ns=2 if name == "expired" else None))
+        for now in (1, 2, 3):
+            engine.tick(now)
+        self.assertEqual([record.task_id for record in engine.records if record.action == "ADMITTED"],
+                         ["boot", "high", "peer"])
+        self.assertEqual([run["state"] for run in engine.snapshot()["runs"][1:3]], ["queued", "expired"])
+        engine.min_execution_priority = None
+        engine.tick(4)
+        self.assertEqual(engine.snapshot()["runs"][1]["state"], "succeeded")
+
+    def test_priority_floor_suspends_owner_without_a_replacement_after_cleanup(self):
+        engine = self.engine()
+        low = Process()
+        low.clean = False
+        engine.register(TaskSpec("low", 1, skip_exit_cleanup=True), lambda: low)
+        run_id = engine.submit("low", Proposal("work"))
+        engine.tick(1)
+        engine.min_execution_priority = 2
+        engine.tick(2)
+        self.assertEqual(engine.owner_task(), "low")
+        self.assertFalse(engine.owns(low.visits[0]))
+        self.assertTrue(any(record.reason == "below_min_execution_priority" for record in engine.records))
+        low.clean = True
+        engine.tick(3)
+        self.assertIsNone(engine.owner_task())
+        self.assertEqual(engine.snapshot()["runs"][-1]["state"], "suspended")
+        self.assertEqual(len(low.visits), 1)
+        engine.min_execution_priority = None
+        engine.tick(4)
+        self.assertEqual(low.visits[-1].run_id, run_id)
+        self.assertGreater(low.visits[-1].owner_epoch, low.visits[0].owner_epoch)
+
+    def test_priority_floor_prevents_reentry_and_preserves_decided_outcome(self):
+        for outcome, expected in ((Decision(RunState.WAITING, "retry", requires_stable=True), "suspended"),
+                                  (Decision(RunState.SUCCEEDED, "complete"), "succeeded")):
+            with self.subTest(expected=expected):
+                engine = self.engine()
+                process = OutcomeProcess(outcome)
+                engine.register(TaskSpec("low", 1), lambda: process)
+                engine.submit("low", Proposal("work"))
+                engine.tick(1)
+                engine.min_execution_priority = 2
+                process.clean = True
+                engine.tick(2)
+                self.assertEqual(engine.snapshot()["runs"][-1]["state"], expected)
+                self.assertIsNone(engine.owner_task())
+                self.assertFalse(any(record.action == "RESUMED_CLEAN" for record in engine.records))
+
     def test_failed_cleanup_keeps_ownership(self):
         engine = self.engine()
         process = Process(done=True)
