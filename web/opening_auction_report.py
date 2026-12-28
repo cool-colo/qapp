@@ -6,6 +6,7 @@ from bisect import bisect_left
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, time, timedelta
+from decimal import Decimal
 import json
 from math import isfinite
 from typing import Any
@@ -268,14 +269,16 @@ def _auction_status(fill_qty: int, order_qty: int | None) -> tuple[str, str]:
     return "未成", "unfilled"
 
 
-def _mysql_inputs(mysql: MySqlSource, params: Row) -> tuple[list[Row], ...]:
+def _mysql_inputs(
+    mysql: MySqlSource, params: Row, *, all_trade_times: bool = False,
+) -> tuple[list[Row], ...]:
     orders = f"""
         SELECT trade_date, client_order_id, venue_order_id, stock_code, side, quantity,
-               limit_price, order_time, NULL AS initialized_at, 'broker' AS origin
+               limit_price, order_time, NULL AS initialized_at, NULL AS submitted_at, NULL AS accepted_at, 'broker' AS origin
         FROM live_order WHERE {SCOPE}
         UNION ALL
         SELECT trade_date, client_order_id, venue_order_id, stock_code, side, quantity,
-               limit_price, order_time, initialized_at, 'local' AS origin
+               limit_price, order_time, initialized_at, submitted_at, accepted_at, 'local' AS origin
         FROM live_order_realtime o WHERE {SCOPE}
           AND NOT EXISTS (
             SELECT 1 FROM live_order_event e
@@ -304,16 +307,17 @@ def _mysql_inputs(mysql: MySqlSource, params: Row) -> tuple[list[Row], ...]:
           AND event_type = 'OrderInitialized' AND reconciliation = FALSE
         ORDER BY local_received_time, id
     """
+    trade_window = "" if all_trade_times else "AND TIME(t.trade_time) >= '09:25:00' AND TIME(t.trade_time) < '09:30:00'"
     trades = f"""
-        SELECT t.trade_date, t.trade_id, t.client_order_id, t.venue_order_id, t.quantity, 'broker' AS origin
+        SELECT t.trade_date, t.trade_id, t.client_order_id, t.venue_order_id, t.quantity,
+               t.price, t.trade_time, 'broker' AS origin
         FROM live_trade t
-        WHERE {SCOPE} AND TIME(t.trade_time) >= '09:25:00' AND TIME(t.trade_time) < '09:30:00'
-          AND t.quantity > 0
+        WHERE {SCOPE} {trade_window} AND t.quantity > 0
         UNION ALL
-        SELECT t.trade_date, t.trade_id, t.client_order_id, t.venue_order_id, t.quantity, 'local' AS origin
+        SELECT t.trade_date, t.trade_id, t.client_order_id, t.venue_order_id, t.quantity,
+               t.price, t.trade_time, 'local' AS origin
         FROM live_trade_realtime t
-        WHERE {SCOPE} AND TIME(t.trade_time) >= '09:25:00' AND TIME(t.trade_time) < '09:30:00'
-          AND t.quantity > 0 AND {actual_local_fill_filter("t")}
+        WHERE {SCOPE} {trade_window} AND t.quantity > 0 AND {actual_local_fill_filter("t")}
     """
     # MySqlSource opens a separate connection per query.
     with ThreadPoolExecutor(max_workers=4) as pool:
@@ -329,7 +333,10 @@ def _first_by_order(rows: list[Row]) -> dict[OrderKey, Row]:
     return result
 
 
-def _build_rows(orders: list[Row], decisions: list[Row], events: list[Row], trades: list[Row]) -> list[Row]:
+def _build_rows(
+    orders: list[Row], decisions: list[Row], events: list[Row], trades: list[Row],
+    *, fill_end: time | None = None,
+) -> list[Row]:
     decision_by_order = _first_by_order(decisions)
     event_by_order = _first_by_order(events)
     merged_orders = {key: dict(row) for key, row in event_by_order.items()}
@@ -342,6 +349,9 @@ def _build_rows(orders: list[Row], decisions: list[Row], events: list[Row], trad
             venue_orders[key[0], row["venue_order_id"]].add(key)
         order.update({name: value for name, value in row.items() if value is not None})
     fill_by_order: dict[OrderKey, int] = defaultdict(int)
+    notional_by_order: dict[OrderKey, Decimal] = defaultdict(Decimal)
+    fill_sizes_by_order: dict[OrderKey, list[int]] = defaultdict(list)
+    missing_fill_prices: set[OrderKey] = set()
     seen_trades = set()
     for trade in sorted(trades, key=lambda item: item["origin"] != "broker"):
         key = _key(trade)
@@ -351,9 +361,20 @@ def _build_rows(orders: list[Row], decisions: list[Row], events: list[Row], trad
                 continue
             key = next(iter(matches))
         trade_key = key[0], trade["trade_id"]
-        if trade_key not in seen_trades:
-            seen_trades.add(trade_key)
-            fill_by_order[key] += int(trade["quantity"])
+        if trade_key in seen_trades:
+            continue
+        seen_trades.add(trade_key)
+        if fill_end is not None:
+            trade_time = trade["trade_time"]
+            if trade_time is None or not OPEN <= trade_time.time() < fill_end:
+                continue
+            fill_sizes_by_order[key].append(int(trade["quantity"]))
+            price = trade["price"]
+            if _positive(price) is None:
+                missing_fill_prices.add(key)
+            else:
+                notional_by_order[key] += Decimal(str(price)) * int(trade["quantity"])
+        fill_by_order[key] += int(trade["quantity"])
 
     rows = []
     for key, order in merged_orders.items():
@@ -385,8 +406,25 @@ def _build_rows(orders: list[Row], decisions: list[Row], events: list[Row], trad
             auction_fill_rate=_ratio(auction_fill_qty, order_qty),
             transfer_ms=transfer_ms, to_decision_ms=to_decision_ms,
         ))
+        if fill_end is not None:
+            rows[-1]["auction_fill_notional"] = None if key in missing_fill_prices else notional_by_order[key]
+            rows[-1]["auction_fill_sizes"] = tuple(sorted(fill_sizes_by_order[key]))
+            rows[-1]["submitted_at"] = order.get("submitted_at")
+            rows[-1]["accepted_at"] = order.get("accepted_at")
+            rows[-1]["auction_submitted"] = bool(
+                order.get("origin") == "broker" or order.get("submitted_at")
+                or order.get("venue_order_id") or auction_fill_qty
+            )
     rows.sort(key=lambda r: (r["trade_date"], r["decision_ns"] or 0, r["client_order_id"]), reverse=True)
     return rows
+
+
+def query_opening_auction_order_summary(
+    mysql: MySqlSource, *, account: str, trader: str, start: date, end: date,
+    fill_end: time | None = None,
+) -> list[Row]:
+    params = dict(account=account, trader=trader, start=start, end=end)
+    return _build_rows(*_mysql_inputs(mysql, params, all_trade_times=fill_end is not None), fill_end=fill_end)
 
 
 def query_opening_auction_orders(
@@ -403,7 +441,7 @@ def query_opening_auction_orders(
     start = start or end - timedelta(days=29)
     if start > end:
         raise ValueError("开始日期不能晚于结束日期")
-    rows = _build_rows(*_mysql_inputs(mysql, dict(account=account, trader=trader, start=start, end=end)))
+    rows = query_opening_auction_order_summary(mysql, account=account, trader=trader, start=start, end=end)
     cutoffs: dict[MarketKey, set[int]] = defaultdict(set)
     for row in rows:
         if code := row["stock_code"]:
