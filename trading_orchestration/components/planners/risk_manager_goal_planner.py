@@ -41,7 +41,7 @@ class RiskManagerGoalPlanner:
                                           triggers=[{"key": context.proposal.key}])
             if context.proposal.payload is not None:
                 self.attempt.validity = context.proposal.payload
-            host.archive_planning_attempt(self.attempt)
+            host.begin_planning_attempt(self.attempt, optimizer_pending=self.degraded is None)
             host._latest_planning_inputs = inputs
             if self.degraded is not None:
                 future = Future()

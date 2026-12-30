@@ -56,6 +56,7 @@ from strategies.target_quantities import TargetQuantityStrategyConfig
 from strategies.target_quantities import TickSnapshot
 from strategies.target_quantities import bar_date
 from trading_orchestration.adapters.orchestrated_strategy_mixin import OrchestratedStrategyMixin
+from trading_orchestration.contexts.auction_session import AuctionQuantitySnapshot, CLIENT_QUANTITY_MODEL
 
 
 class TargetModelPredictionsStrategyConfig(TargetQuantityStrategyConfig, kw_only=True, frozen=True):
@@ -162,15 +163,51 @@ class TargetModelPredictionsStrategy(OrchestratedStrategyMixin, TargetQuantitySt
         )
         self._planning_attempt_persister = None
         self._committed_plan_loader = None
+        self._auction_quantity_loader: Callable[[date, str], dict[str, Any] | None] | None = None
         self._latest_planning_inputs: dict[str, Any] = {}
         self.planning_attempts: dict[str, dict[str, Any]] = {}
         from trading_orchestration.configuration.orchestration_config import OrchestrationConfig
         from trading_orchestration.adapters.strategy_bridge import StrategyBridge
         self.orchestration = StrategyBridge(self, OrchestrationConfig.load(config.task_orchestration_config))
 
-    def configure_planning_archive(self, persister, loader=None) -> None:
+    def configure_planning_archive(self, persister, loader=None, *, auction_quantity_loader=None) -> None:
         self._planning_attempt_persister = persister
         self._committed_plan_loader = loader
+        self._auction_quantity_loader = auction_quantity_loader
+
+    def restore_auction_quantities(self, day: date) -> None:
+        if (self.config.risk_manager_risk_model_id.strip() != CLIENT_QUANTITY_MODEL
+                or self._auction_quantity_loader is None):
+            return
+        current = self.auction_session.quantity_snapshot
+        if current is not None and current.trading_date == day:
+            return
+        archived = self._auction_quantity_loader(day, CLIENT_QUANTITY_MODEL)
+        if archived is not None:
+            snapshot = AuctionQuantitySnapshot.from_inputs(day, archived["request_id"], archived["inputs"])
+            self.auction_session.quantity_snapshot = snapshot
+            self.log.info(f"auction quantities restored date={day} request_id={snapshot.request_id} "
+                          f"snapshot_ts_ns={snapshot.snapshot_ts_ns} stocks={len(snapshot.quantities)}")
+
+    def begin_planning_attempt(self, attempt: PlanningAttempt, *, optimizer_pending: bool) -> None:
+        inputs = attempt.inputs
+        current = self.auction_session.quantity_snapshot
+        if (not optimizer_pending or self.config.risk_manager_risk_model_id.strip() != CLIENT_QUANTITY_MODEL
+                or inputs["context"]["stage"] != "opening_auction"
+                or not inputs["request"]["auction_virtual_match_quantities"]
+                or (current is not None and current.trading_date == attempt.trading_date)):
+            self.archive_planning_attempt(attempt)
+            return
+        inputs["auction_quantity_snapshot_model"] = CLIENT_QUANTITY_MODEL
+        try:
+            snapshot = AuctionQuantitySnapshot.from_inputs(attempt.trading_date, attempt.request_id, inputs)
+            self.archive_planning_attempt(attempt)
+        except Exception:
+            del inputs["auction_quantity_snapshot_model"]
+            raise
+        self.auction_session.quantity_snapshot = snapshot
+        self.log.info(f"auction quantities frozen date={snapshot.trading_date} request_id={snapshot.request_id} "
+                      f"snapshot_ts_ns={snapshot.snapshot_ts_ns} stocks={len(snapshot.quantities)}")
 
     def archive_planning_attempt(self, attempt: PlanningAttempt, plan=None) -> None:
         if self._planning_attempt_persister is not None:
@@ -1045,14 +1082,9 @@ class TargetModelPredictionsStrategy(OrchestratedStrategyMixin, TargetQuantitySt
                 f"investable_asset <= holdings_value: investable_asset={investable_asset} "
                 f"holdings_value={holdings_value} total_asset={total_asset} ")
             investable_asset = float(holdings_value) * 1.005
-        auction_quantities = None
-        if (planning_context is not None and planning_context.stage == "opening_auction"
-                and self.config.risk_manager_risk_model_id.strip() == "topn_openauction_qtylimits_client_g"):
-            auction_quantities = {}
-            for item in (*candidates, *current_holdings):
-                inputs = planning_context.instruments.get(item.instrument_id)
-                quantity = None if inputs is None else inputs.auction_virtual_match_quantity
-                auction_quantities[item.stock_code] = quantity or 0
+        auction_quantities = self._planning_auction_quantities(
+            trading_date, planning_context, candidates, current_holdings,
+        )
         request = ModelTargetPlanningRequest(
             trading_date=trading_date,
             signal_date=signal_date,
@@ -1068,6 +1100,34 @@ class TargetModelPredictionsStrategy(OrchestratedStrategyMixin, TargetQuantitySt
             auction_virtual_match_quantities=auction_quantities,
         )
         return request, forced_exits
+
+    def _planning_auction_quantities(
+        self, day: date, context: ModelTargetPlanningContext | None,
+        candidates: list[ModelTargetCandidate], holdings: list[CurrentHolding],
+    ) -> dict[str, int] | None:
+        if self.config.risk_manager_risk_model_id.strip() != CLIENT_QUANTITY_MODEL:
+            return None
+        instruments = {item.stock_code: item.instrument_id for item in (*candidates, *holdings)}
+        snapshot = self.auction_session.quantity_snapshot
+        if snapshot is not None and snapshot.trading_date == day:
+            quantities = {code: snapshot.quantities.get(code, 0) for code in instruments}
+            missing = len(instruments.keys() - snapshot.quantities.keys())
+            source = f"frozen request_id={snapshot.request_id} snapshot_ts_ns={snapshot.snapshot_ts_ns}"
+        elif context is not None and context.stage == "opening_auction":
+            quantities = {}
+            missing = 0
+            for code, instrument_id in instruments.items():
+                inputs = context.instruments.get(instrument_id)
+                quantity = None if inputs is None else inputs.auction_virtual_match_quantity
+                missing += quantity is None
+                quantities[code] = quantity or 0
+            source = "opening_auction"
+        else:
+            self.log.warning(f"no auction quantity snapshot date={day}; using risk manager profile")
+            return None
+        self.log.info(f"auction quantities date={day} source={source} requested={len(quantities)} "
+                      f"zero={sum(value == 0 for value in quantities.values())} missing={missing}")
+        return quantities
 
     def _account_id_equals(self, account_number: int) -> bool:
         for account in self._broker_accounts():

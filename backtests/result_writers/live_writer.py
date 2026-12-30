@@ -768,6 +768,19 @@ class LiveSnapshotWriter:
         finally:
             connection.close()
 
+    def load_auction_quantity_snapshot(self, account_id: str, trader_id: str,
+                                       trade_date: date, model_id: str) -> dict[str, Any] | None:
+        rows = self._query(
+            "SELECT `payload` FROM `live_target_plan` WHERE `account_id`=%s AND `trader_id`=%s "
+            "AND `trade_date`=%s AND JSON_UNQUOTE(JSON_EXTRACT(`payload`, "
+            "'$.inputs.auction_quantity_snapshot_model'))=%s ORDER BY `id` ASC LIMIT 1",
+            (account_id, trader_id, trade_date, model_id),
+        )
+        if not rows:
+            return None
+        payload = rows[0][0]
+        return json.loads(payload) if isinstance(payload, str) else dict(payload)
+
     def load_committed_target_plan(self, account_id: str, trader_id: str,
                                    trade_date: date) -> dict[str, Any] | None:
         rows = self._query("SELECT `payload` FROM `live_target_plan` WHERE `account_id`=%s "

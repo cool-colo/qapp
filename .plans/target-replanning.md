@@ -42,11 +42,20 @@
 
 ## Shared business rules
 
-Initial, automatic and manual planning use the same request construction, candidate
+Initial, automatic, scheduled and manual planning use the same request construction, candidate
 and holding filters, result annotation and local-exit override code. The external
 risk-manager service is unchanged; its existing `can_buy`/`can_sell` fields carry
 direction restrictions.
 
+- For `topn_openauction_qtylimits_client_g`, freeze the first nonempty opening
+  optimizer request's virtual matched shares before dispatch, even if the solve
+  fails. Later requests that day use current prices and the current candidate/holding
+  union, without subtracting fills. Use the submitted values first, then the same
+  opening batch for additional names, or zero when unavailable.
+- Bootstrap restores the earliest marked `live_target_plan` input for that account,
+  trader, trading day and model, independently of the latest committed target.
+  Read or decoding failures block bootstrap. Without a snapshot, non-auction
+  planning warns and omits both client fields so the service applies its profile.
 - Actual same-day buys prohibit ordinary sells; actual same-day sells prohibit buys,
   including signal stocks that have been fully sold. Scope fills to the strategy.
   Exclude Nautilus reconciliation fills and orders tagged `RECONCILIATION` from
@@ -99,6 +108,12 @@ one-strategy-per-account deployment. Existing target projections and unattribute
 trades are migrated once under that deployment contract.
 Transient local safety plans are archived as attempts and retain their existing
 nonpersistent execution semantics.
+
+With `--write-results`, each backtest run appends a run-specific suffix to its
+planning request IDs. Reusing `BACKTEST_EXPERIMENT_ID` restores the first marked
+auction snapshot without replacing its row when replay time and task IDs repeat.
+All status updates for one attempt still share one ID. Use a new experiment ID
+for independent inputs; live and non-persisted replay IDs remain unchanged.
 
 Daily and opening-auction planning share the committed-target restore path. Restore
 empty versions before consulting projection rows or generating targets. The auction

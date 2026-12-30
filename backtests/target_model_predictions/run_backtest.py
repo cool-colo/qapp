@@ -125,6 +125,7 @@ class BacktestTargetModelPredictionsStrategy(TargetModelPredictionsStrategy):
         self._auction_replay_module = None
         self.streaming_tick_replay = None
         self.replay_audit = None
+        self.planning_archive_run_id: str | None = None
         self.quality = None
         self.metrics = None
         self._stream_cost_fills = {}
@@ -183,6 +184,11 @@ class BacktestTargetModelPredictionsStrategy(TargetModelPredictionsStrategy):
             DataType(DailyPlanningEvent),
             client_id=PLANNING_CLIENT_ID,
         )
+
+    def begin_planning_attempt(self, attempt, *, optimizer_pending: bool) -> None:
+        if self.planning_archive_run_id is not None:
+            attempt.request_id = f"{attempt.request_id}-{self.planning_archive_run_id}"
+        super().begin_planning_attempt(attempt, optimizer_pending=optimizer_pending)
 
     def archive_planning_attempt(self, attempt, plan=None) -> None:
         if self.quality and attempt.trading_date in self.quality.rows:
@@ -1213,7 +1219,11 @@ def configure_target_plan_persistence(
         writer=writer,
         strategy_ref=strategy,
     )
-    strategy.configure_planning_archive(recorder.persist_planning_attempt, recorder.load_committed_plan)
+    strategy.planning_archive_run_id = uuid.uuid4().hex[:16]
+    strategy.configure_planning_archive(
+        recorder.persist_planning_attempt, recorder.load_committed_plan,
+        auction_quantity_loader=recorder.load_auction_quantity_snapshot,
+    )
     engine.add_actor(recorder)
     return writer
 

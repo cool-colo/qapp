@@ -974,6 +974,11 @@ class SnapshotRecorder(Actor):
         return self._writer.load_committed_target_plan(self.config.account_id, self.config.trader_id,
                                                       trading_date)
 
+    def load_auction_quantity_snapshot(self, trading_date: date, model_id: str):
+        return self._writer.load_auction_quantity_snapshot(
+            self.config.account_id, self.config.trader_id, trading_date, model_id,
+        )
+
     def _persist_target_plan(self, plan: Any, attempt: PlanningAttempt) -> bool:
         with self._strategy._trading_action_lock:
             trading_date = plan.trading_date

@@ -679,6 +679,7 @@ class StrategyBridge:
             host._convergence_suspended = True
             self.installing = True
             try:
+                host.restore_auction_quantities(day)
                 if host._target_date != day or not host._target_version:
                     if host._committed_plan_loader is not None:
                         saved = host._committed_plan_loader(day)

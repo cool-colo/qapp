@@ -250,7 +250,10 @@ def _add_snapshot_recorder(
             f"[snapshot] pre-open latency restore skipped: {exc}",
             is_warning=True,
         )
-    strategy.configure_planning_archive(recorder.persist_planning_attempt, recorder.load_committed_plan)
+    strategy.configure_planning_archive(
+        recorder.persist_planning_attempt, recorder.load_committed_plan,
+        auction_quantity_loader=recorder.load_auction_quantity_snapshot,
+    )
     archive_day = pd.Timestamp.now(tz=args.exchange_timezone).date()
     writer.initialize_strategy_trade_scope(str(args.account_id), str(args.trader_id), str(strategy.id))
     strategy.configure_today_fills_loader(lambda trading_date: writer.load_strategy_today_fills(

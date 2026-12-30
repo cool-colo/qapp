@@ -1485,6 +1485,9 @@ class TargetQuantityStrategy(TargetStateOwner, Strategy):
         if trading_date == self._trading_day:
             return
         self._trading_day = trading_date
+        snapshot = self.auction_session.quantity_snapshot
+        if snapshot is not None and snapshot.trading_date != trading_date:
+            self.auction_session.quantity_snapshot = None
         if self.config.auction_enabled:
             self._auction_references = {}
             self._auction_attempted = set()

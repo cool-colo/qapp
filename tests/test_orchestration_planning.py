@@ -19,7 +19,8 @@ class PlanningBoundaryTest(unittest.TestCase):
             config=SimpleNamespace(risk_manager_timeout_secs=10),
             planning_context_builder=SimpleNamespace(build=Mock(return_value="frozen")),
             prepare_target_planning=Mock(return_value=("request", [], None)),
-            capture_planning_inputs=Mock(return_value={}), archive_planning_attempt=Mock(),
+            capture_planning_inputs=Mock(return_value={}), begin_planning_attempt=Mock(),
+            archive_planning_attempt=Mock(),
             _async_scheduler=SimpleNamespace(has_running_loop=False),
             _target_planner=SimpleNamespace(plan=Mock(return_value=plan)),
             replanning_orders=Mock(return_value=[]), finish_target_planning=Mock(return_value=plan),
@@ -30,15 +31,17 @@ class PlanningBoundaryTest(unittest.TestCase):
     def test_committed_before_install_and_parent_is_preserved(self):
         host, bridge, planner, ctx = self.setup_planner()
         actions = []
+        host.begin_planning_attempt.side_effect = lambda attempt, *, optimizer_pending: actions.append("begin")
         host.archive_planning_attempt.side_effect = lambda *args: actions.append("archive")
         bridge.install_model.side_effect = lambda plan: actions.append("install")
         self.assertEqual(planner.plan(ctx).state, RunState.SUCCEEDED)
-        self.assertEqual(actions, ["archive", "archive", "install"])
+        self.assertEqual(actions, ["begin", "archive", "install"])
+        host.begin_planning_attempt.assert_called_once_with(planner.attempt, optimizer_pending=True)
         self.assertEqual(bridge.install_model.call_args.args[0].parent_version, "v1")
 
     def test_persistence_error_never_installs_candidate(self):
         host, bridge, planner, ctx = self.setup_planner()
-        host.archive_planning_attempt.side_effect = [None, RuntimeError("storage failed")]
+        host.archive_planning_attempt.side_effect = RuntimeError("storage failed")
         with self.assertRaisesRegex(RuntimeError, "storage failed"):
             planner.plan(ctx)
         bridge.install_model.assert_not_called()
